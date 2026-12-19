@@ -1,0 +1,507 @@
+"""
+Single dataset loader shared by every distillation method.
+
+Supported: cora, citeseer, pubmed, photo, computers, cs, physics, flickr,
+           ogbn-arxiv, reddit, ogbn-products
+
+    from dataset_loader import load_dataset
+    data = load_dataset("cora")                       # PyG Data
+    data = load_dataset("photo", split="random", seed=0)
+
+Returned object is a ``torch_geometric.data.Data`` with
+    x, y (long, shape [N]), edge_index (undirected, coalesced, no self loops by default),
+    train_mask / val_mask / test_mask (bool, [N]),
+    and plain attributes: name, num_classes, split_name, split_seed, meta (dict of stats).
+
+Design rules
+  * Raw datasets are never modified on disk; all cleaning happens on the in-memory copy.
+  * Every failure is raised as a subclass of ``DatasetError`` with an actionable message.
+  * OOM is raised as ``DatasetOOMError`` (never silently swallowed) so callers can log "OOM".
+  * One shared split definition (``SplitConfig``) is used for every dataset that
+    has no public split; datasets with a public split use it when split="public".
+"""
+from __future__ import annotations
+
+import builtins
+import contextlib
+import difflib
+import gc
+import os
+import shutil
+import time
+from dataclasses import dataclass, asdict
+from typing import Callable, Dict, Optional, Tuple
+
+import torch
+
+# --------------------------------------------------------------------------- #
+# Errors
+# --------------------------------------------------------------------------- #
+
+
+class DatasetError(Exception):
+    """Base class for all loader errors."""
+
+
+class UnknownDatasetError(DatasetError):
+    pass
+
+
+class DatasetDependencyError(DatasetError):
+    pass
+
+
+class DatasetDownloadError(DatasetError):
+    pass
+
+
+class DatasetCorruptError(DatasetError):
+    pass
+
+
+class DatasetDiskError(DatasetError):
+    pass
+
+
+class DatasetOOMError(DatasetError):
+    pass
+
+
+class SplitError(DatasetError):
+    pass
+
+
+# --------------------------------------------------------------------------- #
+# Registry
+# --------------------------------------------------------------------------- #
+
+
+@dataclass(frozen=True)
+class DatasetSpec:
+    name: str
+    family: str                 # planetoid | amazon | coauthor | flickr | reddit | ogb
+    pyg_name: str               # name passed to the underlying constructor
+    has_public_split: bool
+    approx_disk_gb: float       # download + processed, used for the disk check only
+    approx_ram_gb: float        # rough peak RAM for loading, used for the warning only
+
+
+_SPECS: Dict[str, DatasetSpec] = {s.name: s for s in [
+    DatasetSpec("cora",         "planetoid", "Cora",     True,  0.05, 0.5),
+    DatasetSpec("citeseer",     "planetoid", "CiteSeer", True,  0.05, 0.5),
+    DatasetSpec("pubmed",       "planetoid", "PubMed",   True,  0.10, 1.0),
+    DatasetSpec("photo",        "amazon",    "Photo",     False, 0.10, 1.0),
+    DatasetSpec("computers",    "amazon",    "Computers", False, 0.20, 1.5),
+    DatasetSpec("cs",           "coauthor",  "CS",        False, 0.30, 2.0),
+    DatasetSpec("physics",      "coauthor",  "Physics",   False, 0.80, 4.0),
+    DatasetSpec("flickr",       "flickr",    "Flickr",    True,  0.50, 3.0),
+    DatasetSpec("ogbn-arxiv",   "ogb",       "ogbn-arxiv",   True, 0.30, 4.0),
+    DatasetSpec("reddit",       "reddit",    "Reddit",    True,  3.50, 14.0),
+    DatasetSpec("ogbn-products", "ogb",      "ogbn-products", True, 4.00, 18.0),
+]}
+
+_ALIASES = {
+    "citeseer": "citeseer", "cite-seer": "citeseer",
+    "amazon-photo": "photo", "amazon_photo": "photo",
+    "amazon-computers": "computers", "amazon_computers": "computers",
+    "coauthor-cs": "cs", "coauthor_cs": "cs",
+    "coauthor-physics": "physics", "coauthor_physics": "physics",
+    "arxiv": "ogbn-arxiv", "ogbn_arxiv": "ogbn-arxiv",
+    "products": "ogbn-products", "ogbn_products": "ogbn-products",
+}
+
+
+def available_datasets() -> list[str]:
+    return list(_SPECS)
+
+
+def _resolve_name(name: str) -> DatasetSpec:
+    if not isinstance(name, str) or not name.strip():
+        raise UnknownDatasetError(f"Dataset name must be a non-empty string, got {name!r}.")
+    key = name.strip().lower()
+    key = _ALIASES.get(key, key)
+    if key not in _SPECS:
+        close = difflib.get_close_matches(key, list(_SPECS) + list(_ALIASES), n=3)
+        hint = f" Did you mean: {close}?" if close else ""
+        raise UnknownDatasetError(
+            f"Unknown dataset {name!r}.{hint} Available: {available_datasets()}")
+    return _SPECS[key]
+
+
+# --------------------------------------------------------------------------- #
+# Shared split definition (single source of truth for all datasets)
+# --------------------------------------------------------------------------- #
+
+
+@dataclass(frozen=True)
+class SplitConfig:
+    """Used whenever split='random', and for datasets with no public split.
+
+    Stratified by class: for every class, ``train_frac`` / ``val_frac`` of its
+    nodes go to train / val, the rest to test. Defaults are PLACEHOLDERS pending
+    the user's decision (see README, "Open decisions").
+    """
+    train_frac: float = 0.10
+    val_frac: float = 0.10
+    min_per_class: int = 1       # guarantees every class appears in train and val
+
+
+DEFAULT_SPLIT = SplitConfig()
+
+
+def make_random_split(y: torch.Tensor, cfg: SplitConfig = DEFAULT_SPLIT,
+                      seed: int = 0) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    if not (0 < cfg.train_frac < 1 and 0 < cfg.val_frac < 1 and cfg.train_frac + cfg.val_frac < 1):
+        raise SplitError(f"Invalid split fractions: {cfg}")
+    n = y.numel()
+    g = torch.Generator().manual_seed(int(seed))
+    train = torch.zeros(n, dtype=torch.bool)
+    val = torch.zeros(n, dtype=torch.bool)
+    for c in torch.unique(y[y >= 0]).tolist():
+        idx = (y == c).nonzero(as_tuple=True)[0]
+        idx = idx[torch.randperm(idx.numel(), generator=g)]
+        k = idx.numel()
+        n_tr = max(cfg.min_per_class, int(round(k * cfg.train_frac)))
+        n_va = max(cfg.min_per_class, int(round(k * cfg.val_frac)))
+        if n_tr + n_va >= k:
+            raise SplitError(f"Class {c} has only {k} nodes; too few for split {cfg}.")
+        train[idx[:n_tr]] = True
+        val[idx[n_tr:n_tr + n_va]] = True
+    test = ~(train | val)
+    test &= (y >= 0)
+    return train, val, test
+
+
+# --------------------------------------------------------------------------- #
+# Environment helpers
+# --------------------------------------------------------------------------- #
+
+
+def default_root() -> str:
+    env = os.environ.get("GDE_DATA_ROOT")
+    if env:
+        return env
+    if os.path.isdir("/kaggle/working"):
+        return "/kaggle/working/data"
+    return os.path.join(os.getcwd(), "data")
+
+
+def _free_ram_gb() -> Optional[float]:
+    try:
+        with open("/proc/meminfo") as f:
+            for line in f:
+                if line.startswith("MemAvailable"):
+                    return int(line.split()[1]) / 1024 ** 2
+    except OSError:
+        pass
+    return None
+
+
+def _check_disk(root: str, need_gb: float, already_present: bool) -> None:
+    if already_present:
+        return
+    os.makedirs(root, exist_ok=True)
+    free = shutil.disk_usage(root).free / 1024 ** 3
+    if free < need_gb:
+        raise DatasetDiskError(
+            f"Need ~{need_gb:.1f} GB free under {root} but only {free:.1f} GB available. "
+            f"Free space (e.g. delete other datasets under {root}) or set GDE_DATA_ROOT "
+            f"to a bigger volume.")
+
+
+@contextlib.contextmanager
+def _ogb_compat():
+    """Make OGB usable non-interactively on new torch versions. Environment-level only:
+    (1) OGB asks input('Will you proceed? (y/N)') before downloading -> answer 'y';
+    (2) torch>=2.6 defaults weights_only=True which breaks OGB/PyG processed files."""
+    old_input, old_load = builtins.input, torch.load
+    builtins.input = lambda *a, **k: "y"
+
+    def _load(*a, **k):
+        k.setdefault("weights_only", False)
+        return old_load(*a, **k)
+    torch.load = _load
+    try:
+        yield
+    finally:
+        builtins.input, torch.load = old_input, old_load
+
+
+@contextlib.contextmanager
+def _torch_load_compat():
+    old_load = torch.load
+
+    def _load(*a, **k):
+        k.setdefault("weights_only", False)
+        return old_load(*a, **k)
+    torch.load = _load
+    try:
+        yield
+    finally:
+        torch.load = old_load
+
+
+# --------------------------------------------------------------------------- #
+# Per-family raw loaders. Each returns (Data, public_masks or None)
+# --------------------------------------------------------------------------- #
+
+
+def _import_pyg():
+    try:
+        import torch_geometric  # noqa: F401
+    except ImportError as e:
+        raise DatasetDependencyError(
+            "torch_geometric is not installed. On Kaggle: `pip install torch_geometric`.") from e
+
+
+def _load_planetoid(spec, root):
+    from torch_geometric.datasets import Planetoid
+    ds = Planetoid(os.path.join(root, "planetoid"), spec.pyg_name)
+    d = ds[0]
+    return d, (d.train_mask, d.val_mask, d.test_mask)
+
+
+def _load_amazon(spec, root):
+    from torch_geometric.datasets import Amazon
+    return Amazon(os.path.join(root, "amazon"), spec.pyg_name)[0], None
+
+
+def _load_coauthor(spec, root):
+    from torch_geometric.datasets import Coauthor
+    return Coauthor(os.path.join(root, "coauthor"), spec.pyg_name)[0], None
+
+
+def _load_flickr(spec, root):
+    from torch_geometric.datasets import Flickr
+    d = Flickr(os.path.join(root, "flickr"))[0]
+    return d, (d.train_mask, d.val_mask, d.test_mask)
+
+
+def _load_reddit(spec, root):
+    from torch_geometric.datasets import Reddit
+    d = Reddit(os.path.join(root, "reddit"))[0]
+    return d, (d.train_mask, d.val_mask, d.test_mask)
+
+
+def _load_ogb(spec, root):
+    try:
+        from ogb.nodeproppred import PygNodePropPredDataset
+    except ImportError as e:
+        raise DatasetDependencyError("`ogb` is not installed. Run `pip install ogb`.") from e
+    with _ogb_compat():
+        ds = PygNodePropPredDataset(spec.pyg_name, root=os.path.join(root, "ogb"))
+        sp = ds.get_idx_split()
+    d = ds[0]
+    n = d.num_nodes
+    masks = []
+    for k in ("train", "valid", "test"):
+        m = torch.zeros(n, dtype=torch.bool)
+        m[sp[k]] = True
+        masks.append(m)
+    return d, tuple(masks)
+
+
+_LOADERS: Dict[str, Callable] = {
+    "planetoid": _load_planetoid, "amazon": _load_amazon, "coauthor": _load_coauthor,
+    "flickr": _load_flickr, "reddit": _load_reddit, "ogb": _load_ogb,
+}
+
+# processed-folder name used by each family, to detect an existing cache / purge a corrupt one
+def _cache_dir(spec: DatasetSpec, root: str) -> str:
+    sub = {"planetoid": os.path.join("planetoid", spec.pyg_name),
+           "amazon": os.path.join("amazon", spec.pyg_name),
+           "coauthor": os.path.join("coauthor", spec.pyg_name),
+           "flickr": "flickr", "reddit": "reddit",
+           "ogb": os.path.join("ogb", spec.pyg_name.replace("-", "_"))}[spec.family]
+    return os.path.join(root, sub)
+
+
+# --------------------------------------------------------------------------- #
+# Cleaning + validation
+# --------------------------------------------------------------------------- #
+
+
+def _clean(data, spec, *, remove_self_loops: bool, make_undirected: bool):
+    from torch_geometric.data import Data
+    from torch_geometric.utils import coalesce, remove_self_loops as _rsl, to_undirected
+
+    if getattr(data, "x", None) is None:
+        raise DatasetCorruptError(f"{spec.name}: node features missing.")
+    if getattr(data, "y", None) is None:
+        raise DatasetCorruptError(f"{spec.name}: labels missing.")
+    n = data.x.size(0)
+    y = data.y.view(-1).long()
+    ei = data.edge_index.long()
+    if ei.numel() and (ei.min() < 0 or ei.max() >= n):
+        raise DatasetCorruptError(f"{spec.name}: edge_index has node ids outside [0,{n}).")
+    if make_undirected:
+        ei = to_undirected(ei, num_nodes=n)
+    if remove_self_loops:
+        ei, _ = _rsl(ei)
+    ei = coalesce(ei, num_nodes=n)
+    x = data.x.float() if data.x.is_floating_point() else data.x.float()
+    if not torch.isfinite(x).all():
+        x = torch.nan_to_num(x, nan=0.0, posinf=0.0, neginf=0.0)  # reported in meta
+        nan_fixed = True
+    else:
+        nan_fixed = False
+    out = Data(x=x, y=y, edge_index=ei, num_nodes=n)
+    return out, nan_fixed
+
+
+def _validate(d, spec):
+    n = d.num_nodes
+    for k in ("train_mask", "val_mask", "test_mask"):
+        m = getattr(d, k)
+        if m.dtype != torch.bool or m.numel() != n:
+            raise SplitError(f"{spec.name}: {k} malformed.")
+    if (d.train_mask & d.val_mask).any() or (d.train_mask & d.test_mask).any() \
+            or (d.val_mask & d.test_mask).any():
+        raise SplitError(f"{spec.name}: train/val/test masks overlap.")
+    if int(d.train_mask.sum()) == 0:
+        raise SplitError(f"{spec.name}: empty train set.")
+
+
+def _meta(d, spec, nan_fixed: bool) -> dict:
+    from torch_geometric.utils import degree
+    n = d.num_nodes
+    deg = degree(d.edge_index[0], n)
+    return {
+        "name": spec.name,
+        "num_nodes": n,
+        "num_edges": int(d.edge_index.size(1) // 2),     # undirected edge count
+        "num_directed_edges": int(d.edge_index.size(1)),
+        "num_features": int(d.x.size(1)),
+        "num_classes": int(d.y.max().item()) + 1,
+        "num_train": int(d.train_mask.sum()), "num_val": int(d.val_mask.sum()),
+        "num_test": int(d.test_mask.sum()),
+        "label_rate": float(d.train_mask.sum()) / n,
+        "num_isolated": int((deg == 0).sum()),
+        "avg_degree": float(deg.mean()),
+        "feature_nan_fixed": nan_fixed,
+    }
+
+
+# --------------------------------------------------------------------------- #
+# Public API
+# --------------------------------------------------------------------------- #
+
+
+def load_dataset(name: str,
+                 root: Optional[str] = None,
+                 split: str = "auto",
+                 seed: int = 0,
+                 split_config: SplitConfig = DEFAULT_SPLIT,
+                 remove_self_loops: bool = True,
+                 make_undirected: bool = True,
+                 retries: int = 3,
+                 verbose: bool = True):
+    """Load one dataset as a clean PyG Data object.
+
+    split: 'public'  -> official split (error if the dataset has none)
+           'random'  -> SplitConfig stratified random split with ``seed``
+           'auto'    -> public if the dataset has one, else random
+    """
+    spec = _resolve_name(name)
+    root = root or default_root()
+    if split not in ("auto", "public", "random"):
+        raise SplitError(f"split must be 'auto', 'public' or 'random', got {split!r}.")
+    if split == "public" and not spec.has_public_split:
+        raise SplitError(f"{spec.name} has no public split; use split='random' or 'auto'.")
+    eff_split = ("public" if spec.has_public_split else "random") if split == "auto" else split
+
+    _import_pyg()
+    cache = _cache_dir(spec, root)
+    present = os.path.isdir(cache) and any(True for _ in os.scandir(cache))
+    _check_disk(root, spec.approx_disk_gb, present)
+    ram = _free_ram_gb()
+    if verbose and ram is not None and ram < spec.approx_ram_gb:
+        print(f"[dataset_loader] warning: ~{spec.approx_ram_gb:.0f} GB RAM expected for "
+              f"{spec.name}, only {ram:.1f} GB available; may OOM.")
+
+    loader = _LOADERS[spec.family]
+    raw, public_masks, last_err = None, None, None
+    purged = False
+    t0 = time.time()
+    attempt = 0
+    while attempt < max(1, retries):
+        attempt += 1
+        try:
+            with _torch_load_compat():
+                raw, public_masks = loader(spec, root)
+            break
+        except DatasetError:
+            raise
+        except (MemoryError, torch.cuda.OutOfMemoryError) as e:
+            raise DatasetOOMError(f"OOM while loading {spec.name}: {e}") from e
+        except RuntimeError as e:
+            if "out of memory" in str(e).lower():
+                raise DatasetOOMError(f"OOM while loading {spec.name}: {e}") from e
+            last_err = e
+        except OSError as e:
+            if getattr(e, "errno", None) == 28:     # ENOSPC
+                raise DatasetDiskError(f"Disk full while loading {spec.name}: {e}") from e
+            last_err = e
+        except Exception as e:   # network errors, truncated archives, pickle errors...
+            last_err = e
+        # failure: a half-downloaded / corrupt cache is the usual cause -> purge once
+        if verbose:
+            print(f"[dataset_loader] {spec.name} attempt {attempt}/{retries} failed: "
+                  f"{type(last_err).__name__}: {last_err}")
+        if not purged and os.path.isdir(cache):
+            shutil.rmtree(cache, ignore_errors=True)   # only our own cache, never code
+            purged = True
+        gc.collect()
+        time.sleep(min(2 ** attempt, 10))
+    if raw is None:
+        raise DatasetDownloadError(
+            f"Could not load {spec.name} after {retries} attempts "
+            f"(last error: {type(last_err).__name__}: {last_err}). Check internet access "
+            f"(Kaggle: enable Internet in notebook settings), disk space, and library versions.")
+
+    try:
+        data, nan_fixed = _clean(raw, spec, remove_self_loops=remove_self_loops,
+                                 make_undirected=make_undirected)
+        del raw
+        if eff_split == "public":
+            if public_masks is None:
+                raise SplitError(f"{spec.name}: public masks unavailable.")
+            data.train_mask, data.val_mask, data.test_mask = [m.bool() for m in public_masks]
+        else:
+            data.train_mask, data.val_mask, data.test_mask = make_random_split(
+                data.y, split_config, seed)
+        _validate(data, spec)
+        data.name = spec.name
+        data.num_classes = int(data.y.max().item()) + 1
+        data.split_name = eff_split
+        data.split_seed = int(seed) if eff_split == "random" else None
+        data.meta = _meta(data, spec, nan_fixed)
+        data.meta["split"] = eff_split
+        data.meta["split_config"] = asdict(split_config) if eff_split == "random" else None
+        data.meta["load_seconds"] = round(time.time() - t0, 2)
+    except (MemoryError, torch.cuda.OutOfMemoryError) as e:
+        raise DatasetOOMError(f"OOM while preprocessing {spec.name}: {e}") from e
+    except RuntimeError as e:
+        if "out of memory" in str(e).lower():
+            raise DatasetOOMError(f"OOM while preprocessing {spec.name}: {e}") from e
+        raise
+    if verbose:
+        m = data.meta
+        print(f"[dataset_loader] {spec.name}: N={m['num_nodes']:,} E={m['num_edges']:,} "
+              f"F={m['num_features']} C={m['num_classes']} split={eff_split} "
+              f"train/val/test={m['num_train']}/{m['num_val']}/{m['num_test']}")
+    return data
+
+
+if __name__ == "__main__":
+    import argparse
+    p = argparse.ArgumentParser()
+    p.add_argument("names", nargs="*", default=available_datasets())
+    p.add_argument("--root", default=None)
+    p.add_argument("--split", default="auto")
+    a = p.parse_args()
+    for nm in a.names:
+        try:
+            load_dataset(nm, root=a.root, split=a.split)
+        except DatasetError as e:
+            print(f"[FAIL] {nm}: {type(e).__name__}: {e}")
