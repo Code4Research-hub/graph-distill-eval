@@ -28,10 +28,14 @@ Returns clean PyG Data: undirected, coalesced, self-loops removed, long labels, 
 Handles: unknown name (with suggestions), missing deps, download retries + purge of a corrupt cache,
 disk-space and RAM pre-checks, OOM -> `DatasetOOMError`, OGB prompt/torch.load compatibility, NaN features.
 
-## Ratio and splits (decided)
-Project ratio = synthetic nodes / ALL nodes (`n_syn = int(r*N)`), for every method; each method's own native ratio is recorded
-in metadata. Distillation uses all nodes and labels. `load_dataset(split="none")` is the default and attaches no masks;
-`split="public" | "random" | "auto"` plus `SplitConfig` stay available for downstream tasks (random placeholder: stratified 10/10/80).
+## Ratio and node modes (decided)
+Project ratio = synthetic nodes / ALL nodes (`n_syn = int(r*N)`), for every method; native ratios are recorded in metadata.
+`--node-mode heldout|all|split` (loader arg `node_mode`) sets which nodes' labels distillation may use:
+- `heldout` (default): fixed class-stratified seeded held-out set (`--heldout-frac`, default 0.20 = GUESS; `--heldout-seed`, default 0,
+  independent of the run seed) is never used; downstream evaluates on it.
+- `all`: every node/label. `split`: public train split (shared random split if none exists); val+test held out.
+Data carries `distill_mask`, `heldout_mask`, hashes in `meta`; each distilled graph carries `heldout_idx`, `distill_idx`,
+`node_mode`; `distilled/node_sets/*.pt` stores the sets once for the downstream phase.
 
 ## Tested
 GDEM adapter: full flow ran on CPU (Cora, ratio 0.25, tiny epochs) with the real original agent/feat_init/dataset/utils code, using test-only shims for .cuda(), torch_sparse, deeprobust and stub model files. Not run on a GPU.

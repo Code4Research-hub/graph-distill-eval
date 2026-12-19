@@ -32,7 +32,7 @@ class Distiller(BaseDistiller):
     name = "gdem"
     ratio_definition = RATIO_DEFINITION
     ratios = RATIOS
-    setting = "all nodes and labels, no splits (train := all nodes)"
+    setting = "transductive: labels of data.distill_mask nodes only (node_mode all|split|heldout)"
     uses_gnn = False
     gnn_policy = "n/a"
 
@@ -70,8 +70,15 @@ class Distiller(BaseDistiller):
                 num_nodes=gd.num_nodes, num_classes=gd.num_classes)
 
             # ---- distill.py glue (spectral targets, computed on CPU like the original) --
-            args = U.make_args(hp, data.name, ratio, seed)
-            n_syn = int(len(gd.idx_train) * args.reduction_rate)
+            # project ratio is over ALL N nodes; the original's rate is over its labeled set:
+            # rr = (n_syn + 0.5)/|labeled| makes int(|labeled| * rr) == n_syn exactly
+            n_lab = len(gd.idx_train)
+            if n_syn_target > n_lab:
+                raise MethodConfigError(f"n_syn={n_syn_target} (ratio {ratio} of N={data.num_nodes}) exceeds the "
+                                        f"{n_lab} labeled distillation nodes in mode {data.node_mode!r}")
+            rr = (n_syn_target + 0.5) / n_lab
+            args = U.make_args(hp, data.name, rr, seed)
+            n_syn = int(n_lab * args.reduction_rate)
             if kw.get("hparams") is None:
                 args.eigen_k = n_syn          # all tuned configs have eigen_k == n_syn
             args.eigen_k = min(args.eigen_k, n_syn, len(ev_lcc))   # truncated spectrum has <= 2*K eigenpairs
@@ -92,7 +99,7 @@ class Distiller(BaseDistiller):
             class InitAgent(init_defs["GraphAgent"]):
                 def test_with_val(self, x_syn, y_syn):      # evaluation skipped, see module doc
                     return float("nan")
-            InitAgent(args=U.make_args(hp_init, data.name, ratio, seed), data=gd).train()
+            InitAgent(args=U.make_args(hp_init, data.name, rr, seed), data=gd).train()
 
             # ---- distill.py agent ---------------------------------------------------
             class DistillAgent(ag.GraphAgent):

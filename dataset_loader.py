@@ -172,6 +172,43 @@ def make_random_split(y: torch.Tensor, cfg: SplitConfig = DEFAULT_SPLIT,
     return train, val, test
 
 
+NODE_MODES = ("all", "split", "heldout")
+DEFAULT_HELDOUT_FRAC = 0.20     # GUESS, pending the user's choice
+DEFAULT_HELDOUT_SEED = 0        # fixed, independent of the method/run seed -> same set for every method
+
+
+def make_heldout_mask(y: torch.Tensor, frac: float = DEFAULT_HELDOUT_FRAC,
+                      seed: int = DEFAULT_HELDOUT_SEED) -> torch.Tensor:
+    """Class-stratified seeded held-out set: nodes whose LABELS distillation never sees."""
+    if not (0 < frac < 1):
+        raise SplitError(f"heldout_frac must be in (0,1), got {frac}")
+    g = torch.Generator().manual_seed(int(seed))
+    held = torch.zeros(y.numel(), dtype=torch.bool)
+    for c in torch.unique(y[y >= 0]).tolist():
+        idx = (y == c).nonzero(as_tuple=True)[0]
+        k = min(int(round(idx.numel() * frac)), idx.numel() - 1)   # keep >=1 node per class visible
+        if k > 0:
+            held[idx[torch.randperm(idx.numel(), generator=g)[:k]]] = True
+    return held
+
+
+def index_hash(mask: torch.Tensor) -> str:
+    import hashlib
+    return hashlib.md5(mask.nonzero(as_tuple=True)[0].numpy().astype("int64").tobytes()).hexdigest()[:12]
+
+
+def save_node_sets(data, path: str) -> None:
+    """Persist what downstream needs to reuse the exact same node sets."""
+    obj = {"name": data.name, "node_mode": data.node_mode, "meta": data.meta,
+           "distill_idx": data.distill_mask.nonzero(as_tuple=True)[0],
+           "heldout_idx": data.heldout_mask.nonzero(as_tuple=True)[0]}
+    for k in ("train_mask", "val_mask", "test_mask"):
+        if getattr(data, k, None) is not None:
+            obj[k.replace("_mask", "_idx")] = getattr(data, k).nonzero(as_tuple=True)[0]
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    torch.save(obj, path)
+
+
 # --------------------------------------------------------------------------- #
 # Environment helpers
 # --------------------------------------------------------------------------- #
@@ -410,6 +447,9 @@ def _meta(d, spec, nan_fixed: bool) -> dict:
 
 def load_dataset(name: str,
                  root: Optional[str] = None,
+                 node_mode: str = "heldout",
+                 heldout_frac: float = DEFAULT_HELDOUT_FRAC,
+                 heldout_seed: int = DEFAULT_HELDOUT_SEED,
                  split: str = "none",
                  seed: int = 0,
                  split_config: SplitConfig = DEFAULT_SPLIT,
@@ -419,6 +459,16 @@ def load_dataset(name: str,
                  verbose: bool = True):
     """Load one dataset as a clean PyG Data object.
 
+    node_mode decides which nodes' LABELS distillation may use (graph structure and features of
+    all nodes stay visible, i.e. transductive):
+      'heldout' (DEFAULT) a fixed, class-stratified, seeded set (heldout_frac, heldout_seed) is never
+                          used by distillation; downstream evaluates on it
+      'all'               every node and label
+      'split'             original public train split (shared random split if none): distillation sees
+                          train labels only; val+test are the held-out nodes
+    Result carries distill_mask / heldout_mask (+ meta); the held-out set does not depend on the method
+    or run seed.
+
     split: 'public'  -> official split (error if the dataset has none)
            'random'  -> SplitConfig stratified random split with ``seed``
            'auto'    -> public if the dataset has one, else random
@@ -427,6 +477,10 @@ def load_dataset(name: str,
     """
     spec = _resolve_name(name)
     root = root or default_root()
+    if node_mode not in NODE_MODES:
+        raise SplitError(f"node_mode must be one of {NODE_MODES}, got {node_mode!r}.")
+    if node_mode == "split" and split == "none":
+        split = "auto"
     if split not in ("none", "auto", "public", "random"):
         raise SplitError(f"split must be 'none', 'auto', 'public' or 'random', got {split!r}.")
     if split == "public" and not spec.has_public_split:
@@ -498,12 +552,29 @@ def load_dataset(name: str,
                 data.y, split_config, seed)
         if eff_split != "none":
             _validate(data, spec)
+        labeled = data.y >= 0
+        if node_mode == "all":
+            data.heldout_mask = torch.zeros_like(labeled)
+            data.distill_mask = labeled.clone()
+        elif node_mode == "split":
+            data.distill_mask = data.train_mask & labeled
+            data.heldout_mask = data.val_mask | data.test_mask
+        else:
+            data.heldout_mask = make_heldout_mask(data.y, heldout_frac, heldout_seed) & labeled
+            data.distill_mask = labeled & ~data.heldout_mask
+        data.node_mode = node_mode
         data.name = spec.name
         data.num_classes = int(data.y.max().item()) + 1
         data.split_name = eff_split
         data.split_seed = int(seed) if eff_split == "random" else None
         data.meta = _meta(data, spec, nan_fixed)
         data.meta["split"] = eff_split
+        data.meta.update(node_mode=node_mode, num_distill=int(data.distill_mask.sum()),
+                         num_heldout=int(data.heldout_mask.sum()),
+                         heldout_frac=heldout_frac if node_mode == "heldout" else None,
+                         heldout_seed=heldout_seed if node_mode == "heldout" else None,
+                         heldout_hash=index_hash(data.heldout_mask),
+                         distill_hash=index_hash(data.distill_mask))
         data.meta["split_config"] = asdict(split_config) if eff_split == "random" else None
         data.meta["load_seconds"] = round(time.time() - t0, 2)
     except (MemoryError, torch.cuda.OutOfMemoryError) as e:
@@ -515,7 +586,8 @@ def load_dataset(name: str,
     if verbose:
         m = data.meta
         print(f"[dataset_loader] {spec.name}: N={m['num_nodes']:,} E={m['num_edges']:,} "
-              f"F={m['num_features']} C={m['num_classes']} split={eff_split}"
+              f"F={m['num_features']} C={m['num_classes']} mode={node_mode} "
+              f"distill/heldout={m['num_distill']}/{m['num_heldout']} split={eff_split}"
               + (f" train/val/test={m['num_train']}/{m['num_val']}/{m['num_test']}"
                  if eff_split != "none" else ""))
     return data

@@ -7,11 +7,20 @@ from dataset_loader import (load_dataset, UnknownDatasetError, SplitError, make_
 import methods
 
 
-def test_default_has_no_split():
-    d = load_dataset("cora", verbose=False)
-    assert not hasattr(d, "train_mask") and d.split_name == "none" and "num_train" not in d.meta
-    d2 = load_dataset("cora", split="random", verbose=False)
-    assert d2.train_mask.sum() > 0 and d2.meta["num_train"] == int(d2.train_mask.sum())
+def test_node_modes():
+    h1 = load_dataset("cora", verbose=False)                       # default heldout
+    h2 = load_dataset("cora", verbose=False, seed=5)               # run seed must not matter
+    assert h1.node_mode == "heldout" and torch.equal(h1.heldout_mask, h2.heldout_mask)
+    assert h1.meta["heldout_hash"] == h2.meta["heldout_hash"]
+    assert not (h1.heldout_mask & h1.distill_mask).any() and (h1.heldout_mask | h1.distill_mask).all()
+    assert abs(int(h1.heldout_mask.sum()) / h1.num_nodes - 0.2) < 0.01
+    assert not hasattr(h1, "train_mask")
+    a = load_dataset("cora", node_mode="all", verbose=False)
+    assert a.distill_mask.all() and not a.heldout_mask.any()
+    s = load_dataset("cora", node_mode="split", verbose=False)
+    assert int(s.distill_mask.sum()) == 140 and int(s.heldout_mask.sum()) == 1500
+    for c in range(h1.num_classes):                                # every class visible to distillation
+        assert (h1.distill_mask & (h1.y == c)).any()
 
 
 def test_unknown_dataset():

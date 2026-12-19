@@ -2,11 +2,11 @@
 hyperparameters in the original config_distill.json."""
 
 RATIO_DEFINITION = (
-    "PROJECT definition (all methods): ratio r = synthetic nodes / ALL nodes of the real graph, "
-    "n_syn = int(r * N). GDEM runs on all nodes with all labels (train set := every node), so its own "
-    "reduction_rate equals r. (GDEM's ORIGINAL definition was a fraction of the labeled train set; "
-    "see native_equiv_train_ratio in the output metadata.) Not to be confused with GDEM's "
-    "hyperparameter `ratio` (=K1/K, share of smallest eigenvalues)."
+    "PROJECT definition (all methods): ratio r = synthetic nodes / ALL N nodes of the real graph, "
+    "n_syn = int(r * N), whatever node_mode is. GDEM's ORIGINAL rate is a fraction of its labeled set "
+    "(= data.distill_mask nodes here), so the adapter passes native = (n_syn+0.5)/|labeled|; it is "
+    "recorded as native_ratio (and native_equiv_train_ratio vs the public train set). Not to be confused "
+    "with GDEM's hyperparameter `ratio` (=K1/K, share of smallest eigenvalues)."
 )
 
 # Original tuned configs: (dataset, native rate over the PUBLIC train set). Used only to locate the

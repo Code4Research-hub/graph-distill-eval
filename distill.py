@@ -13,7 +13,8 @@ import sys
 
 import torch
 
-from dataset_loader import DatasetError, available_datasets, default_root, load_dataset
+from dataset_loader import (DatasetError, available_datasets, default_root, load_dataset,
+                            save_node_sets)
 from methods import get_method, list_methods
 
 
@@ -21,6 +22,11 @@ def run_one(data, method, ratio, seed, out_dir, device, method_kwargs=None):
     distiller = get_method(method)(device=device, **(method_kwargs or {}))
     out, info = distiller.run(data, ratio, seed)
     tag = f"{data.name}_{method}_r{ratio}_s{seed}"
+    m = data.meta   # node sets are method-independent: saved once, reused by the downstream phase
+    sets = os.path.join(os.path.dirname(out_dir.rstrip("/")), "node_sets",
+                        f"{data.name}_{data.node_mode}_{m['heldout_hash']}.pt")
+    if not os.path.exists(sets):
+        save_node_sets(data, sets)
     os.makedirs(out_dir, exist_ok=True)
     if out is not None:
         torch.save(out, os.path.join(out_dir, tag + ".pt"))
@@ -45,8 +51,11 @@ def main(argv=None):
     p.add_argument("--method-kwargs", default=None,
                    help="JSON string or @file.json passed to the method (e.g. hparams)")
     p.add_argument("--seed", type=int, default=0)
-    p.add_argument("--split", default="none", choices=["none", "auto", "public", "random"],
-                   help="none (default): distill on ALL nodes/labels, no masks")
+    p.add_argument("--node-mode", default="heldout", choices=["heldout", "all", "split"],
+                   help="which nodes' labels distillation may use: heldout (default, fixed seeded held-out "
+                        "set), all, or split (original public train split)")
+    p.add_argument("--heldout-frac", type=float, default=0.20, help="held-out fraction (guess default)")
+    p.add_argument("--heldout-seed", type=int, default=0, help="fixed seed of the held-out set")
     p.add_argument("--root", default=None)
     p.add_argument("--out", default="distilled")
     p.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
@@ -64,7 +73,8 @@ def main(argv=None):
         kw = json.load(open(a.method_kwargs[1:])) if a.method_kwargs.startswith("@") \
             else json.loads(a.method_kwargs)
     try:
-        data = load_dataset(a.dataset, root=a.root or default_root(), split=a.split, seed=a.seed)
+        data = load_dataset(a.dataset, root=a.root or default_root(), node_mode=a.node_mode,
+                            heldout_frac=a.heldout_frac, heldout_seed=a.heldout_seed, seed=a.seed)
     except DatasetError as e:
         print(f"[distill] dataset error: {type(e).__name__}: {e}", file=sys.stderr)
         return 2

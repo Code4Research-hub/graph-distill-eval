@@ -19,7 +19,7 @@ from .ratios import (DONOR, FULL_EIGH_MAX_N, INIT_SELECTION_FRAC, ORIGINAL_TRUNC
 def prepare_features(data, mode: str = "auto") -> torch.Tensor:
     """Reproduce the original feature preprocessing on top of OUR raw features.
     'row'      : torch_geometric NormalizeFeatures (what get_dataset() does for Planetoid)
-    'standard' : StandardScaler fit on ALL rows (DataGraphSAINT fits on train rows; train := all nodes here)
+    'standard' : StandardScaler fit on the distillation (labeled) nodes, as DataGraphSAINT does on train rows
     'none'     : leave as is"""
     if mode == "auto":
         mode = "standard" if data.name in STANDARDIZE_FEATURES else "row"
@@ -32,26 +32,32 @@ def prepare_features(data, mode: str = "auto") -> torch.Tensor:
     if mode == "standard":
         from sklearn.preprocessing import StandardScaler
         x = data.x.numpy()
-        sc = StandardScaler().fit(x)
+        sc = StandardScaler().fit(x[data.distill_mask.numpy()])
         return torch.FloatTensor(sc.transform(x))
     raise ValueError(f"unknown feature normalization {mode!r}")
 
 
 def to_gdem_input(data, transd2ind_cls, feature_norm: str = "auto", seed: int = 0):
     """Build the original `Transd2Ind` object from our loader's Data (no original code edited).
-    Distillation uses ALL nodes and labels: train := every node. The original code also wants val/test
-    index sets; val is only used by feat_init's MLP to pick its best epoch, so val = test = a small
-    seeded random subset (INIT_SELECTION_FRAC of nodes; overlaps train, never used for evaluation).
-    The subset is small to avoid Transd2Ind materializing 3 full-size adjacency copies."""
+    train := data.distill_mask (nodes whose labels distillation may use; the held-out set never
+    appears in any index set). Graph structure/features of all nodes stay visible (transductive, as in
+    the original, whose Laplacian spectrum is of the full graph). val/test index sets are only needed
+    because Transd2Ind wants them: feat_init's MLP uses `val` to pick its best epoch, so val = test =
+    the public val set in 'split' mode, otherwise a seeded random INIT_SELECTION_FRAC subset of the
+    distillation nodes (small to avoid 3 full-size adjacency copies)."""
     n = data.num_nodes
-    g = torch.Generator().manual_seed(int(seed))
-    sub = torch.randperm(n, generator=g)[:max(1, int(n * INIT_SELECTION_FRAC))]
-    sel = torch.zeros(n, dtype=torch.bool)
-    sel[sub] = True
+    train = data.distill_mask
+    if data.node_mode == "split":
+        sel = data.val_mask.clone()
+    else:
+        g = torch.Generator().manual_seed(int(seed))
+        pool = train.nonzero(as_tuple=True)[0]
+        sub = pool[torch.randperm(pool.numel(), generator=g)[:max(1, int(pool.numel() * INIT_SELECTION_FRAC))]]
+        sel = torch.zeros(n, dtype=torch.bool)
+        sel[sub] = True
     shim = SimpleNamespace(
         num_nodes=n, edge_index=data.edge_index, x=prepare_features(data, feature_norm),
-        y=data.y, train_mask=torch.ones(n, dtype=torch.bool), val_mask=sel, test_mask=sel,
-        num_classes=data.num_classes)
+        y=data.y, train_mask=train, val_mask=sel, test_mask=sel, num_classes=data.num_classes)
     return transd2ind_cls(shim)
 
 
@@ -96,7 +102,6 @@ def resolve_hparams(dataset, n_syn, override, cfg_dir: Path, donor=None):
         raise MethodConfigError(f"config_distill.json has no entries for {src_ds!r}")
     n_c, key = min(cands, key=lambda c: abs(math.log(max(n_syn, 1)) - math.log(c[0])))
     hp = dict(cfg[key])
-    hp["dataset"] = dataset
     tuned = own and abs(n_syn - n_c) <= TUNED_TOL * n_c
     hp["eigen_k"] = n_syn                        # every tuned config has eigen_k == n_syn
     return hp, {"tuned": tuned, "source": key if tuned else f"borrowed:{key}", "config_n_syn": n_c}
@@ -121,6 +126,8 @@ def make_args(hp: dict, dataset: str, ratio: float, seed: int, init: bool = Fals
                 normalize_features=True, hidden_dim=256, nlayers=2, epoch_gnn=2000,
                 evaluate_gnn=None, runs=1)
     base.update(hp)
+    # configs carry their own `reduction_rate` (original train-fraction); ours must win
+    base.update(dataset=dataset, reduction_rate=float(ratio), seed=seed, expID=seed)
     return Namespace(**base)
 
 

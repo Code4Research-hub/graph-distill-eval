@@ -25,19 +25,19 @@ Synthetic graph: `A' = I - U' diag(lambda) U'^T` (dense, weighted, already norma
 - Output PyG Data: `x`, `y`, `edge_index` (fully dense, N'^2 edges), `edge_weight` (= A', already normalized, do NOT
   renormalize; flag `edge_weight_is_normalized=True`), plus `eigenvals_syn`, `eigenvecs_syn`, `method_hparams`.
 
-## Ratio definition (project-wide, changed)
-`ratio r = n_syn / N`, a fraction of ALL nodes: `n_syn = int(r * N)`. Distillation uses every node and label; there are no
-train/val/test splits (loader default `split="none"`; splits return only for downstream tasks). GDEM's original
-`reduction_rate` was a fraction of the labeled train set; with train := all nodes the two coincide, so the adapter passes
-`reduction_rate = r`. Metadata records `native_ratio` and, where the public train size is known, `native_equiv_train_ratio`
-(= n_syn / public train size, i.e. the rate the original paper would have used). Per-class counts follow the label
-distribution (max(int(r*n_c),1), remainder to the largest class).
+## Ratio definition (project-wide)
+`ratio r = n_syn / N`, a fraction of ALL N nodes: `n_syn = int(r * N)`, in every node mode. Which nodes' labels
+distillation may use is set by `--node-mode` (default `heldout`): `heldout` = a fixed class-stratified seeded 20% (guess)
+never used; `all`; `split` = public train split (val+test held out). Structure and features of all nodes stay visible
+(transductive, like the original: the Laplacian spectrum is of the full graph). GDEM's original rate is a fraction of its
+labeled set, so the adapter passes `native = (n_syn+0.5)/|labeled|` (recorded as `native_ratio`; `native_equiv_train_ratio`
+= n_syn / public train size). If n_syn exceeds the labeled count the run returns `NO_CONFIG`.
 GDEM's paper settings in the new definition (`--all-ratios`): citeseer 0.00917/0.01819/0.03622, pubmed 0.00079/0.00155/0.00307,
 arxiv 0.00053/0.00268/0.00537, flickr 0.00050/0.00250/0.00500, reddit 0.00033/0.00066/0.00329.
 Do not confuse with GDEM's hyperparameter `ratio` (K1/K).
-Two glue details forced by "train = all nodes": the original `idx_lcc.index(i)` loop is quadratic, so a dict-backed list is
-passed in (same result); feat_init's MLP still needs a selection set for its best epoch, so a seeded random 10% of nodes is
-used (overlaps train, never used for evaluation).
+Glue details: the original `idx_lcc.index(i)` loop is quadratic with large labeled sets, so a dict-backed list is passed in
+(same result); feat_init's MLP needs a selection set for its best epoch: public val in `split` mode, else a seeded random 10% of
+the distillation nodes (never held-out nodes).
 Memory note: the eigenbasis loss is O(K * d^2) with K ~ n_syn, so a common ratio of ~1% on high-dimensional graphs
 (CiteSeer d=3703, CS d=6805, Physics d=8415) will OOM; that is reported, not worked around.
 

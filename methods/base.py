@@ -81,7 +81,10 @@ class BaseDistiller(abc.ABC):
                                 "ratio_definition": self.ratio_definition,
                                 "setting": self.setting, "seed": seed,
                                 "uses_gnn": self.uses_gnn, "gnn_policy": self.gnn_policy,
-                                "split": data.split_name}
+                                "split": data.split_name,
+                                "node_mode": data.node_mode, **{k: data.meta[k] for k in (
+                                    "num_distill", "num_heldout", "heldout_frac", "heldout_seed",
+                                    "heldout_hash", "distill_hash")}}
         try:
             raw = self.distill_raw(data, ratio, seed)
             out = self.to_pyg(raw, data)
@@ -126,6 +129,9 @@ class BaseDistiller(abc.ABC):
         Extend this (not each method) when the extra fields are specified."""
         n = out.x.size(0) if getattr(out, "x", None) is not None else out.num_nodes
         e = out.edge_index.size(1) if getattr(out, "edge_index", None) is not None else 0
+        out.node_mode = data.node_mode
+        out.heldout_idx = data.heldout_mask.nonzero(as_tuple=True)[0]   # same set for every method
+        out.distill_idx = data.distill_mask.nonzero(as_tuple=True)[0]
         out.meta = {**info, "num_nodes": int(n), "num_edges": int(e),
                     "orig_num_nodes": int(data.num_nodes),
                     "orig_num_edges": int(data.meta["num_edges"])}
