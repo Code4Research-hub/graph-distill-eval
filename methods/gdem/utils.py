@@ -12,14 +12,14 @@ import numpy as np
 import torch
 
 from ..base import MethodConfigError
-from .ratios import (DONOR, FULL_EIGH_MAX_N, ORIGINAL_TRUNCATED, STANDARDIZE_FEATURES,
-                      TRUNC_K)
+from .ratios import (DONOR, FULL_EIGH_MAX_N, INIT_SELECTION_FRAC, ORIGINAL_TRUNCATED,
+                      PUBLIC_TRAIN_SIZE, STANDARDIZE_FEATURES, TRUNC_K, TUNED_NATIVE, TUNED_TOL)
 
 
 def prepare_features(data, mode: str = "auto") -> torch.Tensor:
     """Reproduce the original feature preprocessing on top of OUR raw features.
     'row'      : torch_geometric NormalizeFeatures (what get_dataset() does for Planetoid)
-    'standard' : StandardScaler fit on train rows (what DataGraphSAINT does)
+    'standard' : StandardScaler fit on ALL rows (DataGraphSAINT fits on train rows; train := all nodes here)
     'none'     : leave as is"""
     if mode == "auto":
         mode = "standard" if data.name in STANDARDIZE_FEATURES else "row"
@@ -32,18 +32,38 @@ def prepare_features(data, mode: str = "auto") -> torch.Tensor:
     if mode == "standard":
         from sklearn.preprocessing import StandardScaler
         x = data.x.numpy()
-        sc = StandardScaler().fit(x[data.train_mask.numpy()])
+        sc = StandardScaler().fit(x)
         return torch.FloatTensor(sc.transform(x))
     raise ValueError(f"unknown feature normalization {mode!r}")
 
 
-def to_gdem_input(data, transd2ind_cls, feature_norm: str = "auto"):
-    """Build the original `Transd2Ind` object from our loader's Data (no original code edited)."""
+def to_gdem_input(data, transd2ind_cls, feature_norm: str = "auto", seed: int = 0):
+    """Build the original `Transd2Ind` object from our loader's Data (no original code edited).
+    Distillation uses ALL nodes and labels: train := every node. The original code also wants val/test
+    index sets; val is only used by feat_init's MLP to pick its best epoch, so val = test = a small
+    seeded random subset (INIT_SELECTION_FRAC of nodes; overlaps train, never used for evaluation).
+    The subset is small to avoid Transd2Ind materializing 3 full-size adjacency copies."""
+    n = data.num_nodes
+    g = torch.Generator().manual_seed(int(seed))
+    sub = torch.randperm(n, generator=g)[:max(1, int(n * INIT_SELECTION_FRAC))]
+    sel = torch.zeros(n, dtype=torch.bool)
+    sel[sub] = True
     shim = SimpleNamespace(
-        num_nodes=data.num_nodes, edge_index=data.edge_index, x=prepare_features(data, feature_norm),
-        y=data.y, train_mask=data.train_mask, val_mask=data.val_mask, test_mask=data.test_mask,
+        num_nodes=n, edge_index=data.edge_index, x=prepare_features(data, feature_norm),
+        y=data.y, train_mask=torch.ones(n, dtype=torch.bool), val_mask=sel, test_mask=sel,
         num_classes=data.num_classes)
     return transd2ind_cls(shim)
+
+
+class FastIndexList(list):
+    """list whose .index() is O(1). The original get_train_lcc calls idx_lcc.index(i) for every train
+    node, which is quadratic and intractable when train = all nodes; same result, no code edited."""
+    def __init__(self, it):
+        super().__init__(it)
+        self._pos = {v: i for i, v in enumerate(self)}
+
+    def index(self, v, *a):
+        return self._pos[v]
 
 
 def _load_cfg(path: Path):
@@ -53,34 +73,33 @@ def _load_cfg(path: Path):
     return json.loads(path.read_text())
 
 
-def _nearest(keys_ratios, ratio):
+def resolve_hparams(dataset, n_syn, override, cfg_dir: Path, donor=None):
+    """Returns (hparams, source). Priority: user override > tuned config > borrowed config.
+    Ratio is now a fraction of ALL nodes, so configs are matched by synthetic size n_syn (the original
+    keys are fractions of the public train set; n_syn_c = int(rate * PUBLIC_TRAIN_SIZE)). A config is
+    'tuned' only if it belongs to this dataset and its n_syn is within TUNED_TOL of ours."""
     import math
-    return min(keys_ratios, key=lambda r: abs(math.log(r) - math.log(ratio)))
-
-
-def resolve_hparams(dataset, ratio, override, cfg_dir: Path, donor=None):
-    """Returns (hparams, source). Priority: user override > tuned config_distill.json[dataset-ratio]
-    > BORROWED config from a donor dataset (untuned, flagged). Never silently guessed."""
     if override and "distill" in override:
         return dict(override["distill"]), {"tuned": False, "source": "user"}
     cfg = _load_cfg(cfg_dir / "config_distill.json")
-    key = f"{dataset}-{float(ratio)}"
-    if key in cfg:
-        return dict(cfg[key]), {"tuned": True, "source": key}
-    donor = donor or DONOR.get(dataset)
-    if donor is None:
-        raise MethodConfigError(f"No tuned config for {key!r} and no donor dataset defined; "
-                                f"pass kwargs donor=<tuned dataset> or hparams.")
-    pairs = {}
-    for k in cfg:
-        n, r = k.rsplit("-", 1)
-        pairs.setdefault(n, {})[float(r)] = k
-    if donor not in pairs:
-        raise MethodConfigError(f"donor {donor!r} has no tuned configs (have {sorted(pairs)})")
-    dkey = pairs[donor][_nearest(list(pairs[donor]), float(ratio))]
-    hp = dict(cfg[dkey])
-    hp["dataset"], hp["reduction_rate"] = dataset, float(ratio)
-    return hp, {"tuned": False, "source": f"borrowed:{dkey}"}
+    own = dataset in TUNED_NATIVE
+    src_ds = dataset if own else (donor or DONOR.get(dataset))
+    if src_ds not in TUNED_NATIVE:
+        raise MethodConfigError(f"No tuned configs for {dataset!r} and no valid donor ({src_ds!r}); "
+                                f"pass kwargs donor=<one of {sorted(TUNED_NATIVE)}> or hparams.")
+    cands = []
+    for rate in TUNED_NATIVE[src_ds]:
+        key = f"{src_ds}-{rate}"
+        if key in cfg:
+            cands.append((int(rate * PUBLIC_TRAIN_SIZE[src_ds]), key))
+    if not cands:
+        raise MethodConfigError(f"config_distill.json has no entries for {src_ds!r}")
+    n_c, key = min(cands, key=lambda c: abs(math.log(max(n_syn, 1)) - math.log(c[0])))
+    hp = dict(cfg[key])
+    hp["dataset"] = dataset
+    tuned = own and abs(n_syn - n_c) <= TUNED_TOL * n_c
+    hp["eigen_k"] = n_syn                        # every tuned config has eigen_k == n_syn
+    return hp, {"tuned": tuned, "source": key if tuned else f"borrowed:{key}", "config_n_syn": n_c}
 
 
 def resolve_init_hparams(dataset, override, cfg_dir: Path, donor=None):
@@ -144,13 +163,14 @@ def lcc_and_eigen(ds, ut, gd, name, max_full_n=FULL_EIGH_MAX_N):
     f_lcc = d / "idx_lcc.npy"
     cached = f_lcc.exists() and (d / "eigenvalues.npy").exists()
     if cached:
-        idx_lcc = np.load(f_lcc).tolist()
+        idx_lcc = FastIndexList(np.load(f_lcc).tolist())
         L = None
     else:
         idx_lcc, adj_norm_lcc, _ = ds.get_largest_cc(gd.adj_full, gd.num_nodes, name)
         d.mkdir(parents=True, exist_ok=True)
         np.save(f_lcc, idx_lcc)
         L = sp.eye(len(idx_lcc)) - adj_norm_lcc
+    idx_lcc = FastIndexList(idx_lcc)
     n_lcc = len(idx_lcc)
     truncated = name in ORIGINAL_TRUNCATED or n_lcc > max_full_n
     if name in ORIGINAL_TRUNCATED or not truncated:

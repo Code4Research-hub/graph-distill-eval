@@ -28,9 +28,10 @@ Returns clean PyG Data: undirected, coalesced, self-loops removed, long labels, 
 Handles: unknown name (with suggestions), missing deps, download retries + purge of a corrupt cache,
 disk-space and RAM pre-checks, OOM -> `DatasetOOMError`, OGB prompt/torch.load compatibility, NaN features.
 
-## Open decisions
-Photo, Computers, CS, Physics have no public split. Placeholder in `SplitConfig`: stratified 10/10/80 train/val/test, seeded.
-Other datasets use the public split by default (`split="random"` forces the shared split everywhere).
+## Ratio and splits (decided)
+Project ratio = synthetic nodes / ALL nodes (`n_syn = int(r*N)`), for every method; each method's own native ratio is recorded
+in metadata. Distillation uses all nodes and labels. `load_dataset(split="none")` is the default and attaches no masks;
+`split="public" | "random" | "auto"` plus `SplitConfig` stay available for downstream tasks (random placeholder: stratified 10/10/80).
 
 ## Tested
 GDEM adapter: full flow ran on CPU (Cora, ratio 0.25, tiny epochs) with the real original agent/feat_init/dataset/utils code, using test-only shims for .cuda(), torch_sparse, deeprobust and stub model files. Not run on a GPU.

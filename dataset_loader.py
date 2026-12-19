@@ -385,20 +385,22 @@ def _meta(d, spec, nan_fixed: bool) -> dict:
     from torch_geometric.utils import degree
     n = d.num_nodes
     deg = degree(d.edge_index[0], n)
-    return {
+    m = {
         "name": spec.name,
         "num_nodes": n,
         "num_edges": int(d.edge_index.size(1) // 2),     # undirected edge count
         "num_directed_edges": int(d.edge_index.size(1)),
         "num_features": int(d.x.size(1)),
         "num_classes": int(d.y.max().item()) + 1,
-        "num_train": int(d.train_mask.sum()), "num_val": int(d.val_mask.sum()),
-        "num_test": int(d.test_mask.sum()),
-        "label_rate": float(d.train_mask.sum()) / n,
         "num_isolated": int((deg == 0).sum()),
         "avg_degree": float(deg.mean()),
         "feature_nan_fixed": nan_fixed,
+        "num_unlabeled": int((d.y < 0).sum()),
     }
+    if getattr(d, "train_mask", None) is not None:
+        m.update(num_train=int(d.train_mask.sum()), num_val=int(d.val_mask.sum()),
+                 num_test=int(d.test_mask.sum()), label_rate=float(d.train_mask.sum()) / n)
+    return m
 
 
 # --------------------------------------------------------------------------- #
@@ -408,7 +410,7 @@ def _meta(d, spec, nan_fixed: bool) -> dict:
 
 def load_dataset(name: str,
                  root: Optional[str] = None,
-                 split: str = "auto",
+                 split: str = "none",
                  seed: int = 0,
                  split_config: SplitConfig = DEFAULT_SPLIT,
                  remove_self_loops: bool = True,
@@ -420,14 +422,17 @@ def load_dataset(name: str,
     split: 'public'  -> official split (error if the dataset has none)
            'random'  -> SplitConfig stratified random split with ``seed``
            'auto'    -> public if the dataset has one, else random
+           'none'    -> (DEFAULT) no masks at all: distillation uses every node and label.
+                        Splits are only needed for downstream tasks; ask for them there.
     """
     spec = _resolve_name(name)
     root = root or default_root()
-    if split not in ("auto", "public", "random"):
-        raise SplitError(f"split must be 'auto', 'public' or 'random', got {split!r}.")
+    if split not in ("none", "auto", "public", "random"):
+        raise SplitError(f"split must be 'none', 'auto', 'public' or 'random', got {split!r}.")
     if split == "public" and not spec.has_public_split:
         raise SplitError(f"{spec.name} has no public split; use split='random' or 'auto'.")
     eff_split = ("public" if spec.has_public_split else "random") if split == "auto" else split
+    # split == "none": no masks are attached (see below)
 
     _import_pyg()
     cache = _cache_dir(spec, root)
@@ -482,14 +487,17 @@ def load_dataset(name: str,
         data, nan_fixed = _clean(raw, spec, remove_self_loops=remove_self_loops,
                                  make_undirected=make_undirected)
         del raw
-        if eff_split == "public":
+        if eff_split == "none":
+            pass
+        elif eff_split == "public":
             if public_masks is None:
                 raise SplitError(f"{spec.name}: public masks unavailable.")
             data.train_mask, data.val_mask, data.test_mask = [m.bool() for m in public_masks]
         else:
             data.train_mask, data.val_mask, data.test_mask = make_random_split(
                 data.y, split_config, seed)
-        _validate(data, spec)
+        if eff_split != "none":
+            _validate(data, spec)
         data.name = spec.name
         data.num_classes = int(data.y.max().item()) + 1
         data.split_name = eff_split
@@ -507,8 +515,9 @@ def load_dataset(name: str,
     if verbose:
         m = data.meta
         print(f"[dataset_loader] {spec.name}: N={m['num_nodes']:,} E={m['num_edges']:,} "
-              f"F={m['num_features']} C={m['num_classes']} split={eff_split} "
-              f"train/val/test={m['num_train']}/{m['num_val']}/{m['num_test']}")
+              f"F={m['num_features']} C={m['num_classes']} split={eff_split}"
+              + (f" train/val/test={m['num_train']}/{m['num_val']}/{m['num_test']}"
+                 if eff_split != "none" else ""))
     return data
 
 
@@ -517,7 +526,7 @@ if __name__ == "__main__":
     p = argparse.ArgumentParser()
     p.add_argument("names", nargs="*", default=available_datasets())
     p.add_argument("--root", default=None)
-    p.add_argument("--split", default="auto")
+    p.add_argument("--split", default="none")
     a = p.parse_args()
     for nm in a.names:
         try:

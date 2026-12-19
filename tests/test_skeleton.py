@@ -7,6 +7,13 @@ from dataset_loader import (load_dataset, UnknownDatasetError, SplitError, make_
 import methods
 
 
+def test_default_has_no_split():
+    d = load_dataset("cora", verbose=False)
+    assert not hasattr(d, "train_mask") and d.split_name == "none" and "num_train" not in d.meta
+    d2 = load_dataset("cora", split="random", verbose=False)
+    assert d2.train_mask.sum() > 0 and d2.meta["num_train"] == int(d2.train_mask.sum())
+
+
 def test_unknown_dataset():
     try:
         load_dataset("coraa")

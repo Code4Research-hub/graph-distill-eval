@@ -88,17 +88,38 @@ class BaseDistiller(abc.ABC):
         except MethodConfigError as e:
             return None, {**info, "status": "NO_CONFIG", "error": str(e),
                           "seconds": time.time() - t0}
-        except (MemoryError, torch.cuda.OutOfMemoryError):
-            return None, {**info, "status": "OOM", "seconds": time.time() - t0}
+        except (MemoryError, torch.cuda.OutOfMemoryError) as e:
+            return None, self._oom_info(info, e, t0)
         except RuntimeError as e:
             if "out of memory" in str(e).lower():
-                return None, {**info, "status": "OOM", "seconds": time.time() - t0}
+                return None, self._oom_info(info, e, t0)
             raise
         info["seconds"] = time.time() - t0
         info["peak_gpu_mb"] = (torch.cuda.max_memory_allocated() / 2 ** 20) if use_cuda else 0.0
         out = self.finalize(out, data, info)
         info["status"] = "ok"
         return out, info
+
+    def _oom_info(self, info, exc, t0):
+        """OOM is reported as OOM (never worked around) but with proof: exception type, message
+        (CUDA's message states the size of the failed allocation and the GPU capacity) and the
+        traceback tail, printed and stored in the json so a mislabeled error is visible."""
+        import gc
+        import traceback
+        tb = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
+        gpu = {}
+        if torch.cuda.is_available():
+            p = torch.cuda.get_device_properties(0)
+            gpu = {"gpu": p.name, "gpu_total_gb": round(p.total_memory / 2 ** 30, 1),
+                   "peak_allocated_gb": round(torch.cuda.max_memory_allocated() / 2 ** 30, 2)}
+        print(f"[OOM] {info['method']} {info['dataset']} r={info['ratio']}: "
+              f"{type(exc).__name__}: {str(exc)[:300]}\n{tb[-1500:]}")
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()          # so the next ratio in the same process can start clean
+        return {**info, "status": "OOM", "seconds": time.time() - t0,
+                "oom_type": type(exc).__name__, "oom_message": str(exc)[:500],
+                "oom_traceback_tail": tb[-1500:], **gpu}
 
     def finalize(self, out, data, info):
         """Attach the standard metadata block to the distilled PyG graph.

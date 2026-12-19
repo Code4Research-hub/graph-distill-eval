@@ -45,7 +45,8 @@ def main(argv=None):
     p.add_argument("--method-kwargs", default=None,
                    help="JSON string or @file.json passed to the method (e.g. hparams)")
     p.add_argument("--seed", type=int, default=0)
-    p.add_argument("--split", default="auto", choices=["auto", "public", "random"])
+    p.add_argument("--split", default="none", choices=["none", "auto", "public", "random"],
+                   help="none (default): distill on ALL nodes/labels, no masks")
     p.add_argument("--root", default=None)
     p.add_argument("--out", default="distilled")
     p.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")

@@ -22,7 +22,7 @@ from torch_geometric.data import Data
 from ..base import BaseDistiller, MethodConfigError
 from .._isolate import isolated_import, load_script_defs
 from . import utils as U
-from .ratios import FULL_EIGH_MAX_N, RATIO_DEFINITION, RATIOS
+from .ratios import FULL_EIGH_MAX_N, PUBLIC_TRAIN_SIZE, RATIO_DEFINITION, RATIOS
 
 HERE = Path(__file__).parent
 ORIG = HERE / "original"
@@ -32,15 +32,15 @@ class Distiller(BaseDistiller):
     name = "gdem"
     ratio_definition = RATIO_DEFINITION
     ratios = RATIOS
-    setting = "transductive (inductive-style train subgraph for flickr/reddit/arxiv as in original)"
+    setting = "all nodes and labels, no splits (train := all nodes)"
     uses_gnn = False
     gnn_policy = "n/a"
 
     # method_kwargs: hparams={"distill":{...},"init":{...}}, feature_norm="auto|row|standard|none",
     #                work_dir="<cache dir>"
     def check_ratio(self, dataset, ratio):
-        if not (0 < ratio <= 1.0):
-            raise MethodConfigError(f"GDEM ratio is a fraction of train nodes in (0,1], got {ratio}")
+        if not (0 < ratio < 1.0):
+            raise MethodConfigError(f"ratio is a fraction of all nodes, must be in (0,1), got {ratio}")
 
     def distill_raw(self, data, ratio, seed):
         kw = self.method_kwargs
@@ -49,7 +49,9 @@ class Distiller(BaseDistiller):
                 raise RuntimeError("GDEM original code hard-codes .cuda(); a GPU is required.")
             dev = torch.device(self.device)       # "cuda" has no index -> set_device would fail
             torch.cuda.set_device(dev.index if dev.index is not None else torch.cuda.current_device())
-        hp, src = U.resolve_hparams(data.name, ratio, kw.get("hparams"), ORIG / "config", kw.get("donor"))
+        n_syn_target = int(ratio * data.num_nodes)
+        hp, src = U.resolve_hparams(data.name, n_syn_target, kw.get("hparams"), ORIG / "config",
+                                    kw.get("donor"))
         hp_init, src_init = U.resolve_init_hparams(data.name, kw.get("hparams"), ORIG / "config", kw.get("donor"))
         import os
         work = kw.get("work_dir") or os.path.join(
@@ -58,7 +60,7 @@ class Distiller(BaseDistiller):
 
         with U.in_dir(work), isolated_import(ORIG, ["dataset", "utils", "agent"]) as m:
             ds, ut, ag = m.dataset, m.utils, m.agent
-            gd = U.to_gdem_input(data, ds.Transd2Ind, kw.get("feature_norm", "auto"))
+            gd = U.to_gdem_input(data, ds.Transd2Ind, kw.get("feature_norm", "auto"), seed)
 
             # ---- preprocess.py ------------------------------------------------------
             idx_lcc, ev_lcc, evec_lcc, spec = U.lcc_and_eigen(
@@ -70,9 +72,9 @@ class Distiller(BaseDistiller):
             # ---- distill.py glue (spectral targets, computed on CPU like the original) --
             args = U.make_args(hp, data.name, ratio, seed)
             n_syn = int(len(gd.idx_train) * args.reduction_rate)
-            if not src["tuned"] and src["source"].startswith("borrowed"):
+            if kw.get("hparams") is None:
                 args.eigen_k = n_syn          # all tuned configs have eigen_k == n_syn
-            args.eigen_k = args.eigen_k if args.eigen_k < n_syn else n_syn
+            args.eigen_k = min(args.eigen_k, n_syn, len(ev_lcc))   # truncated spectrum has <= 2*K eigenpairs
             eigenvals, eigenvecs = ut.get_syn_eigen(
                 real_eigenvals=ev_lcc, real_eigenvecs=evec_lcc, eigen_k=args.eigen_k, ratio=args.ratio)
             co_x_trans_real = ut.get_subspace_covariance_matrix(eigenvecs, gd.x_full[idx_lcc])
@@ -106,6 +108,10 @@ class Distiller(BaseDistiller):
                 "hparams": {k: v for k, v in vars(args).items()},
                 "hparams_init": hp_init, "n_syn": n_syn,
                 "hp_source": src, "hp_init_source": src_init, "spectrum": spec,
+                "eigen_k_used": int(args.eigen_k),
+                "native_ratio": float(args.reduction_rate),
+                "native_equiv_train_ratio": (n_syn / PUBLIC_TRAIN_SIZE[data.name]
+                                             if data.name in PUBLIC_TRAIN_SIZE else None),
             }
 
     def to_pyg(self, raw, data):
@@ -123,7 +129,10 @@ class Distiller(BaseDistiller):
         out.method_hparams = raw["hparams"]
         out.gdem_info = {"hparams_tuned": raw["hp_source"]["tuned"] and raw["hp_init_source"]["tuned"],
                          "hparams_source": raw["hp_source"]["source"],
-                         "hparams_init_source": raw["hp_init_source"]["source"], **raw["spectrum"]}
+                         "hparams_init_source": raw["hp_init_source"]["source"],
+                         "eigen_k_used": raw["eigen_k_used"], "native_ratio": raw["native_ratio"],
+                         "native_equiv_train_ratio": raw["native_equiv_train_ratio"],
+                         "n_syn": raw["n_syn"], **raw["spectrum"]}
         return out
 
     def finalize(self, out, data, info):

@@ -2,20 +2,29 @@
 hyperparameters in the original config_distill.json."""
 
 RATIO_DEFINITION = (
-    "reduction_rate r: n_syn = int(r * |labeled train nodes|) synthetic nodes "
-    "(fraction of the TRAIN set, not of the whole graph; r=1.0 -> as many nodes as train labels). "
-    "Class counts follow the train label distribution (max(int(r*n_c),1) per class). "
-    "NOT to be confused with GDEM's hyperparameter `ratio` (=K1/K, share of smallest eigenvalues)."
+    "PROJECT definition (all methods): ratio r = synthetic nodes / ALL nodes of the real graph, "
+    "n_syn = int(r * N). GDEM runs on all nodes with all labels (train set := every node), so its own "
+    "reduction_rate equals r. (GDEM's ORIGINAL definition was a fraction of the labeled train set; "
+    "see native_equiv_train_ratio in the output metadata.) Not to be confused with GDEM's "
+    "hyperparameter `ratio` (=K1/K, share of smallest eigenvalues)."
 )
 
-RATIOS = {
+# Original tuned configs: (dataset, native rate over the PUBLIC train set). Used only to locate the
+# tuned config closest in n_syn; sizes below are the public train-set and total node counts.
+TUNED_NATIVE = {
     "citeseer":   [0.25, 0.5, 1.0],
     "pubmed":     [0.25, 0.5, 1.0],
     "ogbn-arxiv": [0.001, 0.005, 0.01],
     "flickr":     [0.001, 0.005, 0.01],
     "reddit":     [0.0005, 0.001, 0.005],
-    # squirrel / twitch-gamer exist in the original repo but are outside our dataset list
 }
+PUBLIC_TRAIN_SIZE = {"citeseer": 120, "pubmed": 60, "ogbn-arxiv": 90941, "flickr": 44625, "reddit": 153431}
+NUM_NODES = {"citeseer": 3327, "pubmed": 19717, "ogbn-arxiv": 169343, "flickr": 89250, "reddit": 232965}
+
+# GDEM's own paper settings expressed in the project ratio (fraction of ALL nodes). (n+0.5)/N so that
+# int(r*N) reproduces the paper's n_syn exactly.
+RATIOS = {ds: [round((int(r * PUBLIC_TRAIN_SIZE[ds]) + 0.5) / NUM_NODES[ds], 6) for r in rs]
+          for ds, rs in TUNED_NATIVE.items()}
 
 # datasets whose features the original code standardizes (StandardScaler fit on train rows,
 # DataGraphSAINT path); every other dataset goes through T.NormalizeFeatures (row-normalize)
@@ -28,8 +37,11 @@ ORIGINAL_TRUNCATED = {"ogbn-arxiv", "flickr", "reddit", "twitch-gamer"}
 FULL_EIGH_MAX_N = 20000
 TRUNC_K = 1000
 
-# Borrowed hyperparameters for (dataset, ratio) pairs with no tuned config. Marked untuned in metadata.
-# Donor = tuned dataset of similar size/type; the donor's nearest ratio (log scale) is used and
-# eigen_k is set to n_syn (every tuned config has eigen_k == n_syn).
+# Hyperparameters: the tuned config whose n_syn is closest (log scale) is used; "tuned" only if within
+# TUNED_TOL of that config's n_syn, else flagged borrowed/untuned. eigen_k is always set to n_syn
+# (every tuned config has eigen_k == n_syn). Datasets without tuned configs use their DONOR's.
+TUNED_TOL = 0.10
+# size of the random subset (fraction of all nodes) GDEM's feat-init MLP needs for best-epoch selection
+INIT_SELECTION_FRAC = 0.10
 DONOR = {"cora": "citeseer", "photo": "pubmed", "computers": "pubmed", "cs": "pubmed",
          "physics": "pubmed", "ogbn-products": "ogbn-arxiv"}
