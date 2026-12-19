@@ -47,7 +47,8 @@ class Distiller(BaseDistiller):
         if kw.get("require_cuda", True):             # False only for CPU shim tests
             if not torch.cuda.is_available():
                 raise RuntimeError("GDEM original code hard-codes .cuda(); a GPU is required.")
-            torch.cuda.set_device(torch.device(self.device))
+            dev = torch.device(self.device)       # "cuda" has no index -> set_device would fail
+            torch.cuda.set_device(dev.index if dev.index is not None else torch.cuda.current_device())
         hp, src = U.resolve_hparams(data.name, ratio, kw.get("hparams"), ORIG / "config", kw.get("donor"))
         hp_init, src_init = U.resolve_init_hparams(data.name, kw.get("hparams"), ORIG / "config", kw.get("donor"))
         import os

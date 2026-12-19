@@ -277,10 +277,29 @@ def _load_flickr(spec, root):
     return d, (d.train_mask, d.val_mask, d.test_mask)
 
 
+# PyG downloads Reddit from data.dgl.ai, which does not resolve from some networks (Kaggle).
+# Same reddit.zip (DGL's own bucket) is tried in order.
+_REDDIT_URLS = (
+    "https://data.dgl.ai/dataset/reddit.zip",
+    "https://dgl-data.s3-accelerate.amazonaws.com/dataset/reddit.zip",
+    "https://dgl-data.s3.us-west-2.amazonaws.com/dataset/reddit.zip",
+)
+
+
 def _load_reddit(spec, root):
     from torch_geometric.datasets import Reddit
-    d = Reddit(os.path.join(root, "reddit"))[0]
-    return d, (d.train_mask, d.val_mask, d.test_mask)
+    path = os.path.join(root, "reddit")
+    errs = []
+    for url in _REDDIT_URLS:
+        cls = type("RedditMirror", (Reddit,), {"url": url})
+        try:
+            d = cls(path)[0]
+            return d, (d.train_mask, d.val_mask, d.test_mask)
+        except Exception as e:                     # DNS / HTTP / truncated zip -> next mirror
+            errs.append(f"{url}: {type(e).__name__}: {e}")
+            shutil.rmtree(os.path.join(path, "raw"), ignore_errors=True)
+            shutil.rmtree(os.path.join(path, "processed"), ignore_errors=True)
+    raise DatasetDownloadError("Reddit download failed on all mirrors:\n  " + "\n  ".join(errs))
 
 
 def _load_ogb(spec, root):
@@ -421,7 +440,6 @@ def load_dataset(name: str,
 
     loader = _LOADERS[spec.family]
     raw, public_masks, last_err = None, None, None
-    purged = False
     t0 = time.time()
     attempt = 0
     while attempt < max(1, retries):
@@ -448,9 +466,10 @@ def load_dataset(name: str,
         if verbose:
             print(f"[dataset_loader] {spec.name} attempt {attempt}/{retries} failed: "
                   f"{type(last_err).__name__}: {last_err}")
-        if not purged and os.path.isdir(cache):
-            shutil.rmtree(cache, ignore_errors=True)   # only our own cache, never code
-            purged = True
+        # a half-downloaded file (e.g. Google Drive returning an HTML page for Flickr, which shows
+        # up as "allow_pickle=False") is purged on EVERY failed attempt; only our own cache dir
+        if os.path.isdir(cache):
+            shutil.rmtree(cache, ignore_errors=True)
         gc.collect()
         time.sleep(min(2 ** attempt, 10))
     if raw is None:
