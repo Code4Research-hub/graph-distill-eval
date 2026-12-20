@@ -113,7 +113,7 @@ class Distiller(BaseDistiller):
                 "eigenvals": eigenvals.detach().cpu(),
                 "eigenvecs": agent.eigenvecs_syn.detach().cpu(),
                 "hparams": {k: v for k, v in vars(args).items()},
-                "hparams_init": hp_init, "n_syn": n_syn,
+                "hparams_init": hp_init, "n_syn": n_syn, "feat_norm": gd.feat_norm_info,
                 "hp_source": src, "hp_init_source": src_init, "spectrum": spec,
                 "eigen_k_used": int(args.eigen_k),
                 "native_ratio": float(args.reduction_rate),
@@ -133,6 +133,7 @@ class Distiller(BaseDistiller):
                    num_nodes=n)
         out.edge_weight_is_normalized = True
         out.eigenvals_syn, out.eigenvecs_syn = lam, U_
+        out.feat_norm = raw["feat_norm"]          # real graph must be transformed identically downstream
         out.method_hparams = raw["hparams"]
         out.gdem_info = {"hparams_tuned": raw["hp_source"]["tuned"] and raw["hp_init_source"]["tuned"],
                          "hparams_source": raw["hp_source"]["source"],

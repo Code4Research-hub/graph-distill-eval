@@ -1,0 +1,73 @@
+"""Downstream evaluation of distilled graphs, or of the FULL graph as a baseline.
+
+  python evaluate.py --task nc --dataset cora --method gdem --ratio 0.02 --seed 0
+  python evaluate.py --task nc --dataset cora --full                       # full-graph baseline
+Node-set options must match those used for distillation (checked via the held-out hash).
+"""
+from __future__ import annotations
+
+import argparse
+import os
+import sys
+
+import torch
+
+from dataset_loader import DatasetError, default_root, load_dataset
+from downstream.base import EvalError, TASKS, save_result
+import downstream.nc.task  # noqa: F401  (registers 'nc')
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser()
+    p.add_argument("--task", default="nc", choices=sorted(TASKS))
+    p.add_argument("--dataset", required=True)
+    p.add_argument("--full", action="store_true", help="evaluate the real graph itself (baseline)")
+    p.add_argument("--method"); p.add_argument("--ratio", type=float); p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--distilled-dir", default="distilled")
+    p.add_argument("--node-mode", default="heldout", choices=["heldout", "all", "split"])
+    p.add_argument("--heldout-frac", type=float, default=0.20)
+    p.add_argument("--heldout-seed", type=int, default=0)
+    p.add_argument("--root", default=None)
+    p.add_argument("--out", default="results")
+    p.add_argument("--models", nargs="+", default=["GCN", "GAT", "GIN"])
+    p.add_argument("--epochs", type=int, default=200)
+    p.add_argument("--eval-seeds", type=int, default=5, help="number of model-init seeds 0..n-1")
+    p.add_argument("--allow-leaky", action="store_true")
+    a = p.parse_args(argv)
+    if not a.full and (a.method is None or a.ratio is None):
+        p.error("need --method and --ratio, or --full")
+    try:
+        real = load_dataset(a.dataset, root=a.root or default_root(), node_mode=a.node_mode,
+                            heldout_frac=a.heldout_frac, heldout_seed=a.heldout_seed)
+    except DatasetError as e:
+        print(f"[evaluate] dataset error: {type(e).__name__}: {e}", file=sys.stderr)
+        return 2
+    task = TASKS[a.task]()
+    from downstream.nc.task import NCConfig
+    cfg = NCConfig(models=tuple(a.models), epochs=a.epochs, eval_seeds=tuple(range(a.eval_seeds)),
+                   allow_leaky=a.allow_leaky)
+    try:
+        if a.full:
+            res, tag = task.run_full(real, cfg), f"{real.name}_full_{real.node_mode}"
+        else:
+            path = os.path.join(a.distilled_dir, a.method, real.name,
+                                f"{real.name}_{a.method}_r{a.ratio}_s{a.seed}.pt")
+            if not os.path.exists(path):
+                print(f"[evaluate] no distilled graph at {path} (status OOM/NO_CONFIG, or not run)", file=sys.stderr)
+                return 2
+            res = task.run_distilled(torch.load(path, weights_only=False), real, cfg)
+            tag = f"{real.name}_{a.method}_r{a.ratio}_s{a.seed}_{real.node_mode}"
+    except EvalError as e:
+        print(f"[evaluate] protocol error: {e}", file=sys.stderr)
+        return 3
+    save_result(res, os.path.join(a.out, a.task), tag)
+    if res["status"] == "ok":
+        for m, r in res["models"].items():
+            print(f"[{a.task}] {tag} {m}: test acc {r['test_acc_mean']:.4f} +- {r['test_acc_std']:.4f}")
+    else:
+        print(f"[{a.task}] {tag}: {res['status']}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

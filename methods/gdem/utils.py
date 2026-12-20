@@ -13,28 +13,19 @@ import torch
 
 from ..base import MethodConfigError
 from .ratios import (DONOR, FULL_EIGH_MAX_N, INIT_SELECTION_FRAC, ORIGINAL_TRUNCATED,
-                      PUBLIC_TRAIN_SIZE, STANDARDIZE_FEATURES, TRUNC_K, TUNED_NATIVE, TUNED_TOL)
+                      PUBLIC_TRAIN_SIZE, TRUNC_K, TUNED_NATIVE, TUNED_TOL)
 
 
-def prepare_features(data, mode: str = "auto") -> torch.Tensor:
-    """Reproduce the original feature preprocessing on top of OUR raw features.
-    'row'      : torch_geometric NormalizeFeatures (what get_dataset() does for Planetoid)
-    'standard' : StandardScaler fit on the distillation (labeled) nodes, as DataGraphSAINT does on train rows
-    'none'     : leave as is"""
+def prepare_features(data, mode: str = "auto"):
+    """Reproduce the original feature preprocessing on top of OUR raw features (see common/features.py).
+    'row' = PyG NormalizeFeatures (get_dataset() for Planetoid); 'standard' = StandardScaler fit on the
+    distillation nodes (DataGraphSAINT fits on train rows). Returns (x, info); info is stored with the
+    distilled graph so downstream evaluation can transform the real graph identically."""
+    from common.features import apply_feature_norm, default_mode, fit_feature_norm
     if mode == "auto":
-        mode = "standard" if data.name in STANDARDIZE_FEATURES else "row"
-    if mode == "none":
-        return data.x.clone()
-    if mode == "row":
-        from torch_geometric.data import Data
-        from torch_geometric.transforms import NormalizeFeatures
-        return NormalizeFeatures()(Data(x=data.x.clone())).x
-    if mode == "standard":
-        from sklearn.preprocessing import StandardScaler
-        x = data.x.numpy()
-        sc = StandardScaler().fit(x[data.distill_mask.numpy()])
-        return torch.FloatTensor(sc.transform(x))
-    raise ValueError(f"unknown feature normalization {mode!r}")
+        mode = default_mode(data.name)
+    info = fit_feature_norm(data.x, mode, data.distill_mask)
+    return apply_feature_norm(data.x, info), info
 
 
 def to_gdem_input(data, transd2ind_cls, feature_norm: str = "auto", seed: int = 0):
@@ -55,10 +46,13 @@ def to_gdem_input(data, transd2ind_cls, feature_norm: str = "auto", seed: int = 
         sub = pool[torch.randperm(pool.numel(), generator=g)[:max(1, int(pool.numel() * INIT_SELECTION_FRAC))]]
         sel = torch.zeros(n, dtype=torch.bool)
         sel[sub] = True
+    x, norm_info = prepare_features(data, feature_norm)
     shim = SimpleNamespace(
-        num_nodes=n, edge_index=data.edge_index, x=prepare_features(data, feature_norm),
+        num_nodes=n, edge_index=data.edge_index, x=x,
         y=data.y, train_mask=train, val_mask=sel, test_mask=sel, num_classes=data.num_classes)
-    return transd2ind_cls(shim)
+    gd = transd2ind_cls(shim)
+    gd.feat_norm_info = norm_info
+    return gd
 
 
 class FastIndexList(list):

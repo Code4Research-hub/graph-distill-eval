@@ -1,0 +1,40 @@
+"""Feature normalization shared by distillation adapters and downstream evaluation.
+
+A distilled graph lives in the feature space its method trained in (e.g. GDEM works on row-normalized
+or standardized features). Downstream evaluation must feed the REAL graph through the identical
+transform, so the transform is stored with the distilled graph (`feat_norm`) and re-applied here.
+"""
+from __future__ import annotations
+
+import torch
+
+STANDARDIZE = {"flickr", "reddit", "ogbn-arxiv", "ogbn-products"}   # GraphSAINT-style, as in GDEM/Bonsai
+
+
+def default_mode(name: str) -> str:
+    return "standard" if name in STANDARDIZE else "row"
+
+
+def fit_feature_norm(x: torch.Tensor, mode: str, fit_mask: torch.Tensor | None = None) -> dict:
+    """mode: 'row' (PyG NormalizeFeatures) | 'standard' (StandardScaler fit on fit_mask rows) | 'none'."""
+    if mode in ("row", "none"):
+        return {"mode": mode}
+    if mode == "standard":
+        from sklearn.preprocessing import StandardScaler
+        xf = x if fit_mask is None else x[fit_mask]
+        sc = StandardScaler().fit(xf.numpy())
+        return {"mode": "standard", "mean": torch.tensor(sc.mean_, dtype=torch.float),
+                "scale": torch.tensor(sc.scale_, dtype=torch.float)}
+    raise ValueError(f"unknown feature normalization {mode!r}")
+
+
+def apply_feature_norm(x: torch.Tensor, info: dict) -> torch.Tensor:
+    mode = info["mode"]
+    if mode == "none":
+        return x.clone()
+    if mode == "row":
+        x = x - x.min()
+        return x / x.sum(dim=-1, keepdim=True).clamp(min=1.0)
+    if mode == "standard":
+        return (x - info["mean"]) / info["scale"]
+    raise ValueError(f"unknown feature normalization {mode!r}")
