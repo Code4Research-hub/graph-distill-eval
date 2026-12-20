@@ -52,3 +52,24 @@ def register(name):
         TASKS[name] = cls
         return cls
     return deco
+
+
+def check_same_node_sets(distilled, real):
+    meta = getattr(distilled, "meta", {})
+    if meta.get("heldout_hash") != real.meta["heldout_hash"] or distilled.node_mode != real.node_mode:
+        raise EvalError(f"held-out set / node_mode of the distilled graph ({distilled.node_mode}, "
+                        f"{meta.get('heldout_hash')}) differs from the real graph's ({real.node_mode}, "
+                        f"{real.meta['heldout_hash']}). Load the real graph with the same node_mode, "
+                        f"heldout_frac and heldout_seed.")
+
+
+def heldout_test_nodes(real, allow_leaky: bool = False):
+    """Nodes a label-based score may use: the held-out set ('split': public test). 'all' is refused."""
+    if real.node_mode == "split":
+        return real.test_mask.nonzero(as_tuple=True)[0]
+    if real.node_mode == "all":
+        if not allow_leaky:
+            raise EvalError("node_mode='all' has no held-out nodes: label-based scores would use nodes whose labels "
+                            "distillation saw. Use heldout/split, or allow_leaky=True (results flagged leaky).")
+        return torch.arange(real.num_nodes)
+    return real.heldout_mask.nonzero(as_tuple=True)[0]

@@ -24,9 +24,9 @@ Extra output metadata (beyond node/edge counts) goes in `BaseDistiller.finalize`
 - Each method folder has a `DOCUMENTATION.md`.
 
 ## Downstream evaluation
-`python evaluate.py --task nc --dataset cora --method gdem --ratio 0.02` (distilled) or `... --full` (full-graph baseline).
+`python evaluate.py --task nc|clustering --dataset cora --method gdem --ratio 0.02` (distilled) or `... --full` (full-graph baseline).
 Tasks live in `downstream/<task>/` and register in `downstream/base.py`; NC done (see `downstream/nc/DOCUMENTATION.md`),
-node clustering and link prediction to follow. Results go to `results/<task>/*.json`.
+node clustering done (Dink-Net, `downstream/clustering/DOCUMENTATION.md`), link prediction to follow. Results go to `results/<task>/*.json`.
 
 ## Loader notes
 Returns clean PyG Data: undirected, coalesced, self-loops removed, long labels, bool masks, plus `data.meta`.

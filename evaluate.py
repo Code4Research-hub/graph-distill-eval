@@ -15,6 +15,7 @@ import torch
 from dataset_loader import DatasetError, default_root, load_dataset
 from downstream.base import EvalError, TASKS, save_result
 import downstream.nc.task  # noqa: F401  (registers 'nc')
+import downstream.clustering.task  # noqa: F401  (registers 'clustering')
 
 
 def main(argv=None):
@@ -29,8 +30,10 @@ def main(argv=None):
     p.add_argument("--heldout-seed", type=int, default=0)
     p.add_argument("--root", default=None)
     p.add_argument("--out", default="results")
-    p.add_argument("--models", nargs="+", default=["GCN", "GAT", "GIN"])
-    p.add_argument("--epochs", type=int, default=200)
+    p.add_argument("--models", nargs="+", default=["GCN", "GAT", "GIN"], help="nc only")
+    p.add_argument("--epochs", type=int, default=200, help="nc only")
+    p.add_argument("--task-kwargs", default=None,
+                   help='JSON for the task config, e.g. clustering: \'{"overrides": {"pre_epochs": 50}}\'')
     p.add_argument("--eval-seeds", type=int, default=5, help="number of model-init seeds 0..n-1")
     p.add_argument("--allow-leaky", action="store_true")
     a = p.parse_args(argv)
@@ -43,9 +46,15 @@ def main(argv=None):
         print(f"[evaluate] dataset error: {type(e).__name__}: {e}", file=sys.stderr)
         return 2
     task = TASKS[a.task]()
+    import json
+    from downstream.clustering.task import ClusteringConfig
     from downstream.nc.task import NCConfig
-    cfg = NCConfig(models=tuple(a.models), epochs=a.epochs, eval_seeds=tuple(range(a.eval_seeds)),
-                   allow_leaky=a.allow_leaky)
+    extra = json.loads(a.task_kwargs) if a.task_kwargs else {}
+    if a.task == "nc":
+        cfg = NCConfig(models=tuple(a.models), epochs=a.epochs, eval_seeds=tuple(range(a.eval_seeds)),
+                       allow_leaky=a.allow_leaky, **extra)
+    else:
+        cfg = ClusteringConfig(eval_seeds=tuple(range(a.eval_seeds)), allow_leaky=a.allow_leaky, **extra)
     try:
         if a.full:
             res, tag = task.run_full(real, cfg), f"{real.name}_full_{real.node_mode}"
@@ -61,9 +70,13 @@ def main(argv=None):
         print(f"[evaluate] protocol error: {e}", file=sys.stderr)
         return 3
     save_result(res, os.path.join(a.out, a.task), tag)
-    if res["status"] == "ok":
+    if res["status"] == "ok" and a.task == "nc":
         for m, r in res["models"].items():
             print(f"[{a.task}] {tag} {m}: test acc {r['test_acc_mean']:.4f} +- {r['test_acc_std']:.4f}")
+    elif res["status"] == "ok":
+        s = res["scores"]
+        print(f"[{a.task}] {tag}: ACC {s['acc_mean']:.4f} NMI {s['nmi_mean']:.4f} ARI {s['ari_mean']:.4f} "
+              f"F1 {s['f1_mean']:.4f} Q {s['modularity_mean']:.4f} (config {res['config_source']})")
     else:
         print(f"[{a.task}] {tag}: {res['status']}")
     return 0
