@@ -22,7 +22,7 @@ Synthetic graph: `A' = I - U' diag(lambda) U'^T` (dense, weighted, already norma
 - Input: our PyG Data (no masks) -> original `Transd2Ind`. Needs CUDA (hard-coded).
 - Feature preprocessing replicated from original: row-normalize (Planetoid-style) or StandardScaler on all rows
   (flickr, reddit, ogbn-arxiv, and, by our default, ogbn-products). Override with `feature_norm`.
-- Output PyG Data: `x`, `y`, `edge_index` (fully dense, N'^2 edges), `edge_weight` (= A', already normalized, do NOT
+- Output PyG Data: `x`, `y`, `edge_index` (fully dense: N'^2 entries; counted as N'(N'+1)/2 undirected pairs of 12 bytes in the budget), `edge_weight` (= A', already normalized, do NOT
   renormalize; flag `edge_weight_is_normalized=True`), plus `eigenvals_syn`, `eigenvecs_syn`, `method_hparams`.
 
 ## Ratio definition (project-wide)
@@ -46,7 +46,7 @@ Original configs are keyed by the old (train-fraction) rate, so they are matched
 same dataset with the closest `n_syn` (log scale) is used and flagged `hparams_tuned=True` only if within 10% of its n_syn;
 otherwise it is borrowed and flagged untuned (`hparams_source="borrowed:<key>"`). Datasets with no tuned config use a donor
 (cora->citeseer, photo/computers/cs/physics->pubmed, ogbn-products->ogbn-arxiv; override `donor`). `eigen_k` is set to
-`n_syn` (true for every tuned config) and clamped to the available spectrum (`eigen_k_used`). Override fully with
+`n_syn` (true for every tuned config) and clamped to the available spectrum (`eigen_k_used`). In the project grid (0.5% / 1% / 3%) exactly three runs are tuned (`hparams_tuned=True`): CiteSeer 1% (33 vs 30 nodes, right at the 10% limit), Flickr 0.5% (446 vs 446), ogbn-arxiv 0.5% (846 vs 909). Every other run is borrowed/untuned (CiteSeer, PubMed, Flickr, arXiv and Reddit runs still use the tuned feature-init config, only the distillation config is borrowed). Override fully with
 `--method-kwargs '{"hparams":{"distill":{...},"init":{...}}}'`.
 
 ## Spectrum

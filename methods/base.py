@@ -5,9 +5,12 @@ one thin adapter, ``adapter.py``, exposing ``class Distiller(BaseDistiller)``. T
 only (a) translates our PyG ``Data`` into whatever the original code expects,
 (b) calls the original entry point, (c) converts the raw output into PyG in ``to_pyg``.
 
-Ratios are NOT unified: each method keeps its own definition (e.g. fraction of nodes,
-fraction of labeled nodes, nodes-per-class, edge budget). The definition lives in the
-method's own ``ratios.py`` and is recorded verbatim in the output metadata.
+Budget: ONE project-wide control, ``n_syn = int(ratio * N)`` (N = all nodes of the real graph). Each adapter
+translates it into whatever its method takes (a rate, nodes per class, a node count, ...) WITHOUT changing the
+method's pipeline; the method's own definition lives in its ratios.py and is recorded in the metadata
+(``native_ratio``, ``ratio_definition``). The achieved size is recorded next to the requested one, and every output
+gets the size accounting of common/size.py (nodes, undirected edges, feature/edge bytes, labels separately, ratios to
+the real graph). Structure-free methods are out of scope; labels may be soft (``y_soft``) and are kept as is.
 """
 from __future__ import annotations
 
@@ -72,6 +75,12 @@ class BaseDistiller(abc.ABC):
         """Distill -> PyG Data (+ standard metadata). Returns (distilled, info).
         info['status'] is 'ok' or 'OOM'; any other exception propagates."""
         self.check_ratio(data.name, ratio)
+        if int(ratio * data.num_nodes) < data.num_classes:      # budget cannot hold one node per class
+            return None, {"method": self.name, "dataset": data.name, "ratio": ratio, "seed": seed,
+                          "status": "TOO_FEW_NODES", "n_syn_requested": int(ratio * data.num_nodes),
+                          "num_classes": int(data.num_classes), "seconds": 0.0,
+                          "error": f"int({ratio} * {data.num_nodes}) = {int(ratio * data.num_nodes)} synthetic "
+                                   f"nodes < {data.num_classes} classes; not run, size NOT raised"}
         _seed_everything(seed)
         use_cuda = str(self.device).startswith("cuda") and torch.cuda.is_available()
         if use_cuda:
@@ -98,6 +107,7 @@ class BaseDistiller(abc.ABC):
                 return None, self._oom_info(info, e, t0)
             raise
         info["seconds"] = time.time() - t0
+        info["n_syn_requested"] = int(ratio * data.num_nodes)
         info["peak_gpu_mb"] = (torch.cuda.max_memory_allocated() / 2 ** 20) if use_cuda else 0.0
         out = self.finalize(out, data, info)
         info["status"] = "ok"
@@ -125,17 +135,27 @@ class BaseDistiller(abc.ABC):
                 "oom_traceback_tail": tb[-1500:], **gpu}
 
     def finalize(self, out, data, info):
-        """Attach the standard metadata block to the distilled PyG graph.
-        Extend this (not each method) when the extra fields are specified."""
-        n = out.x.size(0) if getattr(out, "x", None) is not None else out.num_nodes
-        e = out.edge_index.size(1) if getattr(out, "edge_index", None) is not None else 0
+        """Validate labels, attach node sets and the standard metadata/size block to the distilled PyG graph."""
+        from common.size import graph_size, size_ratios
+        n = out.x.size(0)
+        if getattr(out, "y_soft", None) is not None:              # soft labels survive as they are
+            ys = out.y_soft.float()
+            if ys.dim() != 2 or ys.size(0) != n or ys.size(1) != data.num_classes:
+                raise ValueError(f"y_soft must be [n_syn, C]=[{n}, {data.num_classes}], got {tuple(ys.shape)}")
+            out.y_soft = ys
+            if getattr(out, "y", None) is None:
+                out.y = ys.argmax(1)                              # hard view, convenience only
         out.node_mode = data.node_mode
         out.heldout_idx = data.heldout_mask.nonzero(as_tuple=True)[0]   # same set for every method
         out.distill_idx = data.distill_mask.nonzero(as_tuple=True)[0]
-        out.meta = {**info, "num_nodes": int(n), "num_edges": int(e),
-                    "orig_num_nodes": int(data.num_nodes),
-                    "orig_num_edges": int(data.meta["num_edges"])}
-        info.update(num_nodes=int(n), num_edges=int(e))
+        size = graph_size(out.x, out.edge_index, getattr(out, "edge_weight", None), out.y,
+                          getattr(out, "y_soft", None))
+        ratios = size_ratios(size, data.meta["size"])
+        info.update(n_syn_achieved=n, ratio_achieved=n / data.num_nodes, size=size, real_size=data.meta["size"],
+                    **ratios)
+        info["n_syn_gap"] = n - info["n_syn_requested"]
+        out.meta = {**info, "num_nodes": int(n), "num_edges": size["num_edges"],
+                    "orig_num_nodes": int(data.num_nodes), "orig_num_edges": int(data.meta["num_edges"])}
         return out
 
 

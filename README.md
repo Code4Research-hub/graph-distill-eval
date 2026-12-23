@@ -26,12 +26,20 @@ Extra output metadata (beyond node/edge counts) goes in `BaseDistiller.finalize`
 ## Downstream evaluation
 `python evaluate.py --task nc|clustering --dataset cora --method gdem --ratio 0.02` (distilled) or `... --full` (full-graph baseline).
 Tasks live in `downstream/<task>/` and register in `downstream/base.py`; NC done (see `downstream/nc/DOCUMENTATION.md`),
-node clustering done (Dink-Net, `downstream/clustering/DOCUMENTATION.md`), link prediction to follow. Results go to `results/<task>/*.json`.
+node clustering done (DiffClus, `downstream/clustering/DOCUMENTATION.md`), link prediction to follow. Results go to `results/<task>/*.json`.
 
 ## Loader notes
 Returns clean PyG Data: undirected, coalesced, self-loops removed, long labels, bool masks, plus `data.meta`.
 Handles: unknown name (with suggestions), missing deps, download retries + purge of a corrupt cache,
 disk-space and RAM pre-checks, OOM -> `DatasetOOMError`, OGB prompt/torch.load compatibility, NaN features.
+
+## Budget and size accounting (decided)
+Control: `n_syn = int(r*N)` for every method (adapters translate it, pipelines untouched); structure-free methods are out of scope;
+labels may be soft (`y_soft`, kept as is, NC trains on them). Every distilled graph gets, in `meta` and the json: `n_syn_requested`,
+`n_syn_achieved`, `n_syn_gap`, `size` (nodes, undirected edge pairs, feature_bytes, edge_bytes, total_bytes = features + edges, label_bytes
+SEPARATE), `real_size`, and `node_ratio / edge_ratio / byte_ratio`. Storage convention (identical for every graph, see `common/size.py`):
+features dense float32 (sparse variant also reported); edges = undirected pairs, 8 B each + 4 B if weighted; labels outside the total
+(hard 4 B/node, soft 4*C B/node). ratio grid (decided): 0.5%, 1%, 3% for every dataset (`--common-ratios`); grid points with fewer nodes than classes get status TOO_FEW_NODES.
 
 ## Ratio and node modes (decided)
 Project ratio = synthetic nodes / ALL nodes (`n_syn = int(r*N)`), for every method; native ratios are recorded in metadata.

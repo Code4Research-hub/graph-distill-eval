@@ -568,6 +568,9 @@ def load_dataset(name: str,
         data.split_name = eff_split
         data.split_seed = int(seed) if eff_split == "random" else None
         data.meta = _meta(data, spec, nan_fixed)
+        from common.size import graph_size
+        data.meta["size"] = graph_size(data.x, data.edge_index, y=data.y,
+                                       undirected_simple=bool(remove_self_loops and make_undirected))
         data.meta["split"] = eff_split
         data.meta.update(node_mode=node_mode, num_distill=int(data.distill_mask.sum()),
                          num_heldout=int(data.heldout_mask.sum()),

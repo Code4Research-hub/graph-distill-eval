@@ -33,7 +33,7 @@ def main(argv=None):
     p.add_argument("--models", nargs="+", default=["GCN", "GAT", "GIN"], help="nc only")
     p.add_argument("--epochs", type=int, default=200, help="nc only")
     p.add_argument("--task-kwargs", default=None,
-                   help='JSON for the task config, e.g. clustering: \'{"overrides": {"pre_epochs": 50}}\'')
+                   help='JSON for the task config, e.g. clustering: \'{"epochs_p1": 100, "overrides": {"hidden_dim": 128}}\'')
     p.add_argument("--eval-seeds", type=int, default=5, help="number of model-init seeds 0..n-1")
     p.add_argument("--allow-leaky", action="store_true")
     a = p.parse_args(argv)

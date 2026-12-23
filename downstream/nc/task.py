@@ -64,9 +64,9 @@ def make_eval_sets(real, cfg: NCConfig):
     return train, val, real.heldout_mask.nonzero(as_tuple=True)[0]
 
 
-def _graph(x, ei, ew, y, dev, normalized):
+def _graph(x, ei, ew, y, dev, normalized, y_soft=None):
     return dict(x=x.to(dev), ei=ei.to(dev), ew=None if ew is None else ew.to(dev), y=y.to(dev),
-                normalized=normalized)
+                normalized=normalized, y_soft=None if y_soft is None else y_soft.to(dev))
 
 
 def _fit(model_name, train_g, real_g, loss_idx, val_idx, test_idx, nclasses, hidden, cfg, seed):
@@ -79,7 +79,10 @@ def _fit(model_name, train_g, real_g, loss_idx, val_idx, test_idx, nclasses, hid
     for ep in range(cfg.epochs):
         model.train()
         out = model(train_g["x"], train_g["ei"], train_g["ew"], normalized=train_g["normalized"])
-        loss = F.cross_entropy(out[loss_idx], train_g["y"][loss_idx])
+        if train_g.get("y_soft") is not None:       # soft labels: cross-entropy with the soft target distribution
+            loss = -(train_g["y_soft"][loss_idx] * F.log_softmax(out[loss_idx], 1)).sum(1).mean()
+        else:
+            loss = F.cross_entropy(out[loss_idx], train_g["y"][loss_idx])
         opt.zero_grad()
         loss.backward()
         opt.step()
@@ -125,7 +128,9 @@ class NodeClassification:
         train_idx, val_idx, test_idx, base = self._common(real, cfg)
         base.update(kind="distilled", method=meta.get("method"), ratio=meta.get("ratio"),
                     distill_seed=meta.get("seed"), syn_nodes=int(distilled.x.size(0)),
-                    syn_edges=int(distilled.edge_index.size(1)))
+                    syn_edges=int(distilled.edge_index.size(1)),
+                    soft_labels=getattr(distilled, "y_soft", None) is not None,
+                    size=meta.get("size"), byte_ratio=meta.get("byte_ratio"))
         info = getattr(distilled, "feat_norm", None) or feat_norm_override
         if info is None:
             info = fit_feature_norm(real.x, default_mode(real.name), real.distill_mask)
@@ -137,7 +142,8 @@ class NodeClassification:
             real_g = _graph(apply_feature_norm(real.x, info), real.edge_index, None, real.y, dev, False)
             ew = getattr(distilled, "edge_weight", None)
             train_g = _graph(distilled.x, distilled.edge_index, ew, distilled.y, dev,
-                             bool(getattr(distilled, "edge_weight_is_normalized", False)))
+                             bool(getattr(distilled, "edge_weight_is_normalized", False)),
+                             getattr(distilled, "y_soft", None))
             loss_idx = torch.arange(distilled.x.size(0))
             res = {}
             for m in cfg.models:

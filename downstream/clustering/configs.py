@@ -1,41 +1,25 @@
-"""Dink-Net hyperparameters per dataset (pretrain + finetune), from the README/scripts of the original repo.
+"""DiffClus hyperparameters per dataset.
 
-Original (README of pretrain/, scripts/*.sh):            hid  pre_lr  pre_ep  ft_lr  ft_ep
-  cora        512   1e-3  200   1e-2  200
-  citeseer   1536   5e-4  200   1e-2  200
-  amazon_photo (DGL) 512 1e-3  500   1e-2  100
-  ogbn_arxiv  (DGL, 3 layers, batch 8192) 1500 1e-4 10 1e-4 30
-We run the non-DGL DinkNet (1 GCN layer, spmm on a normalized adjacency) for EVERY dataset, because it accepts the
-already-normalized WEIGHTED adjacency GDEM produces, and needs no DGL. So photo and arxiv are not exactly the
-paper setting; arxiv's 3-layer batched DGL config is not applicable and is borrowed from photo. Datasets without an
-original config borrow one (flagged untuned in the results).
+The authors' tuned values live in original_diffclus/configs/hpo_best_params.py (7 datasets: cora, citeseer, pubmed,
+photo, computers, cs, physics) and are read from there at run time (never copied). Other datasets borrow a donor's values
+and are flagged untuned. Two caveats are carried into every result:
+  * the 7 sets were tuned on the FULL real graphs, so they are not tuned for a distilled graph (any ratio);
+  * physics and pubmed share four identical values (momentum, drop_edge_p_2, drop_feat_p_2, coassign_floor_mult); the
+    authors' own file says this was never confirmed as a genuine tie. Kept exactly as given.
+Donor choice (a guess, by size / feature type; the user may change it): the largest tuned graph for the large ones.
 """
-from dataclasses import dataclass
+from __future__ import annotations
+
+BORROW = {"flickr": "pubmed", "ogbn-arxiv": "physics", "reddit": "physics", "ogbn-products": "physics"}
+
+# training budget from original_diffclus/scripts/run.py defaults
+EPOCHS_P1, EPOCHS_P2, N_LAYERS = 1000, 500, 2
+AUTO_POOL_MAX_NODES = 20_000     # exact pool up to here; README: approximate pool for "Physics, or anything beyond"
 
 
-@dataclass(frozen=True)
-class DinkConfig:
-    hid_units: int
-    pre_lr: float
-    pre_epochs: int
-    ft_lr: float
-    ft_epochs: int
-
-
-ORIGINAL = {
-    "cora": DinkConfig(512, 1e-3, 200, 1e-2, 200),
-    "citeseer": DinkConfig(1536, 5e-4, 200, 1e-2, 200),
-    "photo": DinkConfig(512, 1e-3, 500, 1e-2, 100),
-}
-BORROW = {                      # dataset -> dataset whose config is reused (untuned)
-    "pubmed": "cora", "computers": "photo", "cs": "citeseer", "physics": "citeseer",
-    "flickr": "photo", "ogbn-arxiv": "photo", "reddit": "photo", "ogbn-products": "photo",
-}
-
-
-def get_config(dataset: str):
-    """returns (DinkConfig, source) with source 'original' or 'borrowed:<dataset>'"""
-    if dataset in ORIGINAL:
-        return ORIGINAL[dataset], "original"
+def get_config(dataset: str, original: dict):
+    """returns (hp dict, source): 'original' or 'borrowed:<dataset>'"""
+    if dataset in original:
+        return dict(original[dataset]), "original"
     donor = BORROW[dataset]
-    return ORIGINAL[donor], f"borrowed:{donor}"
+    return dict(original[donor]), f"borrowed:{donor}"

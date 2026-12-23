@@ -1,88 +1,52 @@
-"""Node clustering with Dink-Net (Liu et al., ICML 2023), original code in original_dinknet/ (verbatim).
+"""Node clustering with DiffClus (Panigrahi et al., CODS YRS 2026; the user's own method), original code in
+original_diffclus/ (verbatim), glue in adapter.py.
 
-Pipeline per evaluation seed (all label-free, exactly the original two stages):
-  1. pre-train DinkNet with the discrimination loss only (pretrain.py loop), then initialise the cluster centres
-     with sklearn KMeans(n_init=20) on the embeddings (the original's `clustering(finetune=False, cuda=False)`);
-  2. fine-tune with the clustering (dilation + shrink) + tradeoff*discrimination loss (main.py loop).
-Distilled graph: both stages train on the distilled graph; then the REAL graph is embedded with the trained encoder
-and each real node is assigned to the nearest learned centre. Full-graph baseline: both stages train on the real graph.
-Scores: ACC / NMI / ARI / macro-F1 on the held-out nodes only (labels used only for scoring), plus modularity of the
-assignment on the whole real graph (label-free).
+Per evaluation seed, all label-free (the original's pipeline): Phase 1 BYOL pretraining -> KMeans centre init -> Phase 2
+dual-gated refinement, on the TRAINING graph (the distilled graph, or the real graph for the full-graph baseline).
+Then the REAL graph is embedded with the trained encoder:
+  primary    : KMeans(n_init=10, random_state=seed) on the L2-normalised real-graph embeddings of ALL real nodes (this is the
+               original's final step, `evaluate_clustering`), scored on the held-out nodes only;
+  secondary  : nearest LEARNED centre (argmax of the trained soft assignment), i.e. centres learned on the distilled graph
+               are transferred. Reported under `scores_centre`.
+Scores: ACC / NMI / ARI / macro-F1 (Hungarian) on the held-out nodes (labels used only here) + modularity of the assignment
+on the whole real graph (label-free). Last epoch, no checkpoint selection (as the original).
 
-Differences from the original scripts (on purpose): the original selects the epoch with the best ACC against the TRUE
-labels in both stages and starts from the shipped pretrained models/*.pt (trained on the full real graphs: leakage).
-Here: last epoch, no shipped weights, all training on the graph being evaluated. kmeans via sklearn (no libKMCUDA).
-Full-batch only (no DGL neighbour sampling): big graphs may OOM, reported as OOM.
+Honest caveats, also stored in each result: tuned settings exist for 7 datasets and were tuned on FULL real graphs, not on
+distilled ones; other datasets borrow (config_tuned=False). Full-batch: big graphs may OOM (reported as OOM). The exact
+candidate pool is O(n^2): `pool="auto"` uses the authors' approximate pool above 20k training nodes.
 """
 from __future__ import annotations
 
 import time
-from dataclasses import asdict, dataclass, field
-from pathlib import Path
-from typing import Optional, Sequence
+from dataclasses import dataclass, field
+from typing import Sequence
 
 import numpy as np
 import torch
-from torch_geometric.nn.conv.gcn_conv import gcn_norm
+import torch.nn.functional as F
+from sklearn.cluster import KMeans
 
 from common.features import apply_feature_norm, default_mode, fit_feature_norm
-from common.isolate import isolated_import
 from ..base import (EvalError, check_same_node_sets, heldout_test_nodes, is_oom, oom_result, register)
-from .configs import DinkConfig, get_config
+from . import adapter
+from .configs import AUTO_POOL_MAX_NODES, EPOCHS_P1, EPOCHS_P2, N_LAYERS, get_config
 from .metrics import cluster_metrics, modularity
-
-ORIG = Path(__file__).parent / "original_dinknet" / "pretrain"
-STUBS = ["dgl", "dgl.function", "dgl.nn", "dgl.nn.pytorch", "libKMCUDA", "wandb", "munkres"]   # imported at module level, unused here
 
 
 @dataclass
 class ClusteringConfig:
     eval_seeds: Sequence[int] = (0, 1, 2, 3, 4)
     allow_leaky: bool = False
-    tradeoff: float = 1e-10          # original default
-    overrides: dict = field(default_factory=dict)   # any DinkConfig field, e.g. {"pre_epochs": 50}
+    pool: str = "auto"                    # auto | exact | approx
+    push_top_m: int = 32                  # approx pool only (original default)
+    epochs_p1: int = EPOCHS_P1
+    epochs_p2: int = EPOCHS_P2
+    n_layers: int = N_LAYERS
+    overrides: dict = field(default_factory=dict)   # any hpo key, e.g. {"hidden_dim": 64, "knn_k": 5}
     device: str = "cuda" if torch.cuda.is_available() else "cpu"
 
 
-def _norm_adj(edge_index, edge_weight, n, already_normalized):
-    if already_normalized:                         # e.g. GDEM: use the adjacency as is
-        ei, ew = edge_index, edge_weight
-    else:                                          # D^-1/2 (A+I) D^-1/2, as the original load_data
-        ei, ew = gcn_norm(edge_index, edge_weight, n, add_self_loops=True)
-    return torch.sparse_coo_tensor(ei, ew.float(), (n, n)).coalesce()
-
-
-def _graph(x, edge_index, edge_weight, n, already_normalized, dev):
-    return x.float().unsqueeze(0).to(dev), _norm_adj(edge_index, edge_weight, n, already_normalized).to(dev)
-
-
-def _train_dink(m, x, adj, n_cluster, dc: DinkConfig, cfg: ClusteringConfig, seed):
-    m.utils.setup_seed(seed)
-    dev = x.device
-    model = m.model.DinkNet(n_in=x.size(-1), n_h=dc.hid_units, n_cluster=n_cluster, tradeoff=cfg.tradeoff,
-                            activation="prelu").to(dev)
-    opt = torch.optim.Adam(model.parameters(), lr=dc.pre_lr)
-    for _ in range(dc.pre_epochs):                                  # stage 1: pretrain.py loop
-        model.train()
-        opt.zero_grad()
-        loss, _ = model.cal_loss(x, adj, finetune=False)
-        loss.backward()
-        opt.step()
-    model.eval()
-    with torch.no_grad():                                           # sets cluster_center from KMeans(n_init=20)
-        model.clustering(x, adj, finetune=False, cuda=False)
-    opt = torch.optim.Adam(model.parameters(), lr=dc.ft_lr)
-    for _ in range(dc.ft_epochs):                                   # stage 2: main.py loop
-        model.train()
-        opt.zero_grad()
-        loss, _ = model.cal_loss(x, adj)
-        loss.backward()
-        opt.step()
-    model.eval()
-    return model
-
-
-def _summ(runs):
+def _summ(runs, prefix=""):
     out = {"runs": runs}
     for k in ("acc", "nmi", "ari", "f1", "modularity"):
         a = np.array([r[k] for r in runs])
@@ -95,36 +59,52 @@ class NodeClustering:
     name = "clustering"
 
     def _run(self, train_gr, real, test_idx, base, cfg):
-        dc0, source = get_config(real.name)
-        dc = DinkConfig(**{**asdict(dc0), **cfg.overrides})
-        base.update(config_source=source if not cfg.overrides else source + "+overrides",
-                    config_tuned=(source == "original" and not cfg.overrides), dink_config=asdict(dc),
-                    model="DinkNet (non-DGL, 1 GCN layer, spmm)")
-        n_cluster = real.num_classes
-        dev = cfg.device
         t0 = time.time()
-        runs = []
         try:
-            real_x = apply_feature_norm(real.x, base["_info"])
-            rx, radj = _graph(real_x, real.edge_index, None, real.num_nodes, False, dev)
-            if train_gr is None:                                    # full-graph baseline: train on the real graph
-                tx, tadj = rx, radj
-            else:
-                tx, tadj = train_gr(dev)
-            if tx.size(1) < n_cluster:
-                raise EvalError(f"training graph has {tx.size(1)} nodes < {n_cluster} clusters")
-            y = real.y.numpy()
-            tn = test_idx.numpy()
-            with isolated_import(ORIG, ["model", "utils"], stubs=STUBS,
-                                 attr_stubs={"ogb.nodeproppred": ["DglNodePropPredDataset"]}) as m:
+            with adapter.load_original() as orig:
+                hp0, source = get_config(real.name, orig.hpo)
+                hp = {**hp0, **cfg.overrides}
+                base.update(config_source=source if not cfg.overrides else source + "+overrides",
+                            config_tuned=(source == "original" and not cfg.overrides), hp=hp,
+                            epochs=[cfg.epochs_p1, cfg.epochs_p2], n_layers=cfg.n_layers,
+                            hp_caveat="tuned on full real graphs, not on distilled graphs")
+                if real.name in ("physics", "pubmed") and source == "original":
+                    base["hp_warning"] = "physics/pubmed share 4 identical values in the authors' file (unconfirmed)"
+                dev = torch.device(cfg.device)
+                n_cluster = real.num_classes
+                real_x = apply_feature_norm(real.x, base["_info"]).float().to(dev)
+                real_ei = real.edge_index.to(dev)
+                if train_gr is None:                                       # full-graph baseline
+                    tx, tei, tew, normalized = real_x, real_ei, None, False
+                else:
+                    tx, tei, tew, normalized = train_gr(dev)
+                n = tx.size(0)
+                if n < n_cluster:
+                    raise EvalError(f"training graph has {n} nodes < {n_cluster} clusters")
+                if tew is not None:
+                    base["neg_weight_frac"] = float((tew < 0).float().mean())
+                    base["weights_normalized"] = bool(normalized)
+                kind = cfg.pool if cfg.pool != "auto" else ("exact" if n <= AUTO_POOL_MAX_NODES else "approx")
+                cand, pinfo = adapter.build_pool(orig, tx, tei, tew, n, dev, hp, kind, normalized, cfg.push_top_m)
+                base["pool_info"] = pinfo
+                W = adapter.make_model_class(orig)
+                y = real.y.numpy()
+                tn = test_idx.numpy()
+                runs_k, runs_c = [], []
                 for s in cfg.eval_seeds:
-                    model = _train_dink(m, tx, tadj, n_cluster, dc, cfg, s)
+                    model, last = adapter.train_model(orig, W, tx, tei, tew, cand, n_cluster, s, hp, cfg.epochs_p1,
+                                                      cfg.epochs_p2, cfg.n_layers, dev, normalized)
                     with torch.no_grad():
-                        y_hat = model.clustering(rx, radj)          # nearest learned centre for every real node
-                    sc = cluster_metrics(y[tn], y_hat[tn])
-                    sc["modularity"] = modularity(real.edge_index, torch.from_numpy(y_hat), real.num_nodes)
-                    sc["seed"] = s
-                    runs.append(sc)
+                        h = model.embed(real_x, real_ei)                   # real graph, its own (unweighted) GCN norm
+                        centre = model.soft_assignment(h).argmax(-1).cpu().numpy()
+                    Z = F.normalize(h, dim=1).cpu().numpy()
+                    kmeans = KMeans(n_clusters=n_cluster, n_init=10, random_state=s).fit_predict(Z)
+                    for runs, pred in ((runs_k, kmeans), (runs_c, centre)):
+                        sc = cluster_metrics(y[tn], pred[tn])
+                        sc["modularity"] = modularity(real.edge_index, torch.from_numpy(pred), real.num_nodes)
+                        sc["seed"] = s
+                        sc["n_pos_last"] = last.get("n_pos")
+                        runs.append(sc)
                     del model
         except EvalError:
             raise
@@ -133,13 +113,15 @@ class NodeClustering:
                 return oom_result({k: v for k, v in base.items() if k != "_info"}, e)
             raise
         base.pop("_info")
-        return {**base, "status": "ok", "seconds": time.time() - t0, "scores": _summ(runs)}
+        return {**base, "status": "ok", "seconds": time.time() - t0, "scores": _summ(runs_k),
+                "scores_centre": _summ(runs_c)}
 
     def _base(self, real, cfg, test_idx):
-        return {"task": "clustering", "dataset": real.name, "node_mode": real.node_mode,
+        return {"task": "clustering", "clusterer": "diffclus", "dataset": real.name, "node_mode": real.node_mode,
                 "heldout_hash": real.meta["heldout_hash"], "num_scored": int(test_idx.numel()),
                 "n_clusters": real.num_classes, "leaky": bool(real.node_mode == "all"),
-                "protocol": "last epoch, no shipped pretrained weights, scored on held-out nodes"}
+                "protocol": "train on given graph, embed real graph, KMeans on real embeddings (primary) / learned "
+                            "centres (secondary); last epoch; scored on held-out nodes"}
 
     def run_distilled(self, distilled, real, cfg: ClusteringConfig = ClusteringConfig()):
         check_same_node_sets(distilled, real)
@@ -148,17 +130,19 @@ class NodeClustering:
         base = self._base(real, cfg, test_idx)
         base.update(kind="distilled", method=meta.get("method"), ratio=meta.get("ratio"),
                     distill_seed=meta.get("seed"), syn_nodes=int(distilled.x.size(0)),
-                    syn_edges=int(distilled.edge_index.size(1)))
+                    syn_edges=int(distilled.edge_index.size(1)),
+                    size=meta.get("size"), byte_ratio=meta.get("byte_ratio"))
         info = getattr(distilled, "feat_norm", None)
         if info is None:
             info = fit_feature_norm(real.x, default_mode(real.name), real.distill_mask)
             base["feat_norm_warning"] = "distilled graph carries no feat_norm; used dataset default"
         base["feat_norm"], base["_info"] = info["mode"], info
         normalized = bool(getattr(distilled, "edge_weight_is_normalized", False))
+        ew0 = getattr(distilled, "edge_weight", None)
 
         def train_gr(dev):
-            return _graph(distilled.x, distilled.edge_index, getattr(distilled, "edge_weight", None),
-                          distilled.x.size(0), normalized, dev)
+            ew = None if ew0 is None else ew0.float().to(dev)
+            return distilled.x.float().to(dev), distilled.edge_index.to(dev), ew, normalized
         return self._run(train_gr, real, test_idx, base, cfg)
 
     def run_full(self, real, cfg: ClusteringConfig = ClusteringConfig(), feat_norm: str = "auto"):

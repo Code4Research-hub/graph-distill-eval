@@ -33,7 +33,8 @@ def run_one(data, method, ratio, seed, out_dir, device, method_kwargs=None):
     with open(os.path.join(out_dir, tag + ".json"), "w") as f:
         json.dump(info, f, indent=2, default=str)
     print(f"[distill] {tag}: {info['status']} ({info.get('seconds', 0):.1f}s)"
-          + (f" nodes={info['num_nodes']} edges={info['num_edges']}" if out is not None else ""))
+          + (f" nodes={info['num_nodes']} (asked {info['n_syn_requested']}) edges={info['num_edges']} "
+             f"bytes={info['size']['total_bytes']:,} ({info['byte_ratio']:.4f} of real)" if out is not None else ""))
     return info
 
 
@@ -82,7 +83,7 @@ def main(argv=None):
         ratios = [a.ratio]
     elif a.common_ratios:
         from common.ratios import COMMON_RATIOS
-        ratios = list(COMMON_RATIOS)
+        ratios = list(COMMON_RATIOS.get(data.name, []))
     else:
         ratios = get_method(a.method)(device=a.device, **kw).supported_ratios(data.name)
     if not ratios:
