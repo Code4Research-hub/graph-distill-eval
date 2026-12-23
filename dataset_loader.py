@@ -456,7 +456,11 @@ def load_dataset(name: str,
                  remove_self_loops: bool = True,
                  make_undirected: bool = True,
                  retries: int = 3,
-                 verbose: bool = True):
+                 verbose: bool = True,
+                 lp_remove_edges: bool = False,
+                 lp_val_frac: float = 0.05,
+                 lp_test_frac: float = 0.10,
+                 lp_edge_seed: int = 0):
     """Load one dataset as a clean PyG Data object.
 
     node_mode decides which nodes' LABELS distillation may use (graph structure and features of
@@ -468,6 +472,12 @@ def load_dataset(name: str,
                           train labels only; val+test are the held-out nodes
     Result carries distill_mask / heldout_mask (+ meta); the held-out set does not depend on the method
     or run seed.
+
+    lp_remove_edges: link-prediction setting. The shared edge split (common/edges.py, one per dataset, seeded by
+    lp_edge_seed, independent of the method and run seed) is drawn from the full graph and the validation + test
+    edges are REMOVED from data.edge_index before anything sees it (full edge list kept in data.edge_index_full,
+    split in data.edge_split). Default False: the graph is untouched and link-prediction results on graphs distilled
+    from it are flagged leaky (held-out edges influenced the distillation).
 
     split: 'public'  -> official split (error if the dataset has none)
            'random'  -> SplitConfig stratified random split with ``seed``
@@ -579,6 +589,15 @@ def load_dataset(name: str,
                          heldout_hash=index_hash(data.heldout_mask),
                          distill_hash=index_hash(data.distill_mask))
         data.meta["split_config"] = asdict(split_config) if eff_split == "random" else None
+        data.meta["lp_edges_removed"] = False
+        if lp_remove_edges:
+            from common.edges import make_edge_split, train_graph_edges
+            sp = make_edge_split(data.edge_index, data.num_nodes, lp_val_frac, lp_test_frac, lp_edge_seed)
+            data.edge_index_full, data.edge_split = data.edge_index, sp
+            data.edge_index = train_graph_edges(sp)
+            data.meta.update(lp_edges_removed=True, edge_split_hash=sp["hash"], lp_val_frac=lp_val_frac,
+                             lp_test_frac=lp_test_frac, lp_edge_seed=int(lp_edge_seed),
+                             num_edges_after_removal=int(data.edge_index.size(1) // 2))
         data.meta["load_seconds"] = round(time.time() - t0, 2)
     except (MemoryError, torch.cuda.OutOfMemoryError) as e:
         raise DatasetOOMError(f"OOM while preprocessing {spec.name}: {e}") from e

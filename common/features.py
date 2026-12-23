@@ -28,7 +28,21 @@ def fit_feature_norm(x: torch.Tensor, mode: str, fit_mask: torch.Tensor | None =
     raise ValueError(f"unknown feature normalization {mode!r}")
 
 
-def apply_feature_norm(x: torch.Tensor, info: dict) -> torch.Tensor:
+def apply_feature_norm(x: torch.Tensor, info: dict, edge_index: torch.Tensor | None = None) -> torch.Tensor:
+    """info may carry `gcf_hops` K (GCGP distils features that live AFTER K graph-convolution hops of the standardized
+    features): then `edge_index` (the real graph the evaluation is allowed to use, e.g. TRAIN edges only for link
+    prediction) is required and x <- GCF^K(base transform of x)."""
+    out = _apply_base(x, info)
+    hops = int(info.get("gcf_hops", 0) or 0)
+    if hops:
+        if edge_index is None:
+            raise ValueError(f"feature transform needs the graph ({hops} GCF hops): pass edge_index")
+        from common.edges import gcf
+        out = gcf(out, edge_index, hops)
+    return out
+
+
+def _apply_base(x: torch.Tensor, info: dict) -> torch.Tensor:
     mode = info["mode"]
     if mode == "none":
         return x.clone()

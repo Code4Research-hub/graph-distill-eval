@@ -4,8 +4,8 @@ Storage convention (state it next to every reported number):
   features : dense float32, n * d * 4 bytes.   (also reported: CSR float32+int32 `feature_bytes_sparse`, because real
              bag-of-words features are sparse and synthetic ones are dense)
   edges    : counted as UNDIRECTED stored pairs (u<=v, a self loop counts once), each pair = 2 x int32 indices = 8 bytes,
-             plus one float32 weight = 4 bytes if the graph is weighted (any weight != 1). A weighted graph whose weights are
-             not symmetric is counted as directed entries (flag `edge_symmetric=False`).
+             plus one float32 weight = 4 bytes if the graph is weighted (any weight != 1). A graph whose edge set or weights are
+             not symmetric (e.g. GCGP's directed adjacency) is counted as directed entries (flag `edge_symmetric=False`).
   nodes    : no bytes of their own (ids are implicit); they enter through features and edge indices.
   total_bytes = feature_bytes + edge_bytes          <- the budget axis
   labels   : OUTSIDE the total, reported in `label_bytes`: hard = n * 4 (int32), soft = n * C * 4 (float32).
@@ -41,7 +41,9 @@ def graph_size(x: torch.Tensor, edge_index: torch.Tensor, edge_weight=None, y=No
     symmetric = True
     if weighted:
         symmetric = _symmetric(edge_index, edge_weight, n)
-    if weighted and not symmetric:
+    elif not undirected_simple:
+        symmetric = _symmetric(edge_index, torch.ones(edge_index.size(1)), n) if edge_index.numel() else True
+    if not symmetric:
         n_edges = int(edge_index.size(1))
     elif undirected_simple:
         n_edges = int(edge_index.size(1) // 2)

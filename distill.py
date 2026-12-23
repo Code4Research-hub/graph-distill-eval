@@ -23,7 +23,7 @@ def run_one(data, method, ratio, seed, out_dir, device, method_kwargs=None):
     out, info = distiller.run(data, ratio, seed)
     tag = f"{data.name}_{method}_r{ratio}_s{seed}"
     m = data.meta   # node sets are method-independent: saved once, reused by the downstream phase
-    sets = os.path.join(os.path.dirname(out_dir.rstrip("/")), "node_sets",
+    sets = os.path.join(os.path.dirname(os.path.dirname(out_dir.rstrip("/"))), "node_sets",
                         f"{data.name}_{data.node_mode}_{m['heldout_hash']}.pt")
     if not os.path.exists(sets):
         save_node_sets(data, sets)
@@ -57,6 +57,12 @@ def main(argv=None):
                         "set), all, or split (original public train split)")
     p.add_argument("--heldout-frac", type=float, default=0.20, help="held-out fraction (guess default)")
     p.add_argument("--heldout-seed", type=int, default=0, help="fixed seed of the held-out set")
+    p.add_argument("--lp-remove-edges", action="store_true",
+                   help="link-prediction setting: remove the shared val/test edges from the graph BEFORE distillation "
+                        "(otherwise link-prediction results on this distilled graph are flagged leaky)")
+    p.add_argument("--lp-val-frac", type=float, default=0.05)
+    p.add_argument("--lp-test-frac", type=float, default=0.10)
+    p.add_argument("--lp-edge-seed", type=int, default=0, help="fixed seed of the shared edge split")
     p.add_argument("--root", default=None)
     p.add_argument("--out", default="distilled")
     p.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
@@ -75,7 +81,9 @@ def main(argv=None):
             else json.loads(a.method_kwargs)
     try:
         data = load_dataset(a.dataset, root=a.root or default_root(), node_mode=a.node_mode,
-                            heldout_frac=a.heldout_frac, heldout_seed=a.heldout_seed, seed=a.seed)
+                            heldout_frac=a.heldout_frac, heldout_seed=a.heldout_seed, seed=a.seed,
+                            lp_remove_edges=a.lp_remove_edges, lp_val_frac=a.lp_val_frac,
+                            lp_test_frac=a.lp_test_frac, lp_edge_seed=a.lp_edge_seed)
     except DatasetError as e:
         print(f"[distill] dataset error: {type(e).__name__}: {e}", file=sys.stderr)
         return 2

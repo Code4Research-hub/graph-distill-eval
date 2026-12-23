@@ -24,9 +24,9 @@ Extra output metadata (beyond node/edge counts) goes in `BaseDistiller.finalize`
 - Each method folder has a `DOCUMENTATION.md`.
 
 ## Downstream evaluation
-`python evaluate.py --task nc|clustering --dataset cora --method gdem --ratio 0.02` (distilled) or `... --full` (full-graph baseline).
+`python evaluate.py --task nc|clustering|linkpred --dataset cora --method gdem --ratio 0.02` (distilled) or `... --full` (full-graph baseline).
 Tasks live in `downstream/<task>/` and register in `downstream/base.py`; NC done (see `downstream/nc/DOCUMENTATION.md`),
-node clustering done (DiffClus, `downstream/clustering/DOCUMENTATION.md`), link prediction to follow. Results go to `results/<task>/*.json`.
+node clustering done (DiffClus, `downstream/clustering/DOCUMENTATION.md`), link prediction (`downstream/linkpred/DOCUMENTATION.md`, shared edge split in `common/edges.py`, `--lp-remove-edges` on distill.py/evaluate.py). Results go to `results/<task>/*.json`.
 
 ## Loader notes
 Returns clean PyG Data: undirected, coalesced, self-loops removed, long labels, bool masks, plus `data.meta`.
@@ -54,3 +54,7 @@ Data carries `distill_mask`, `heldout_mask`, hashes in `meta`; each distilled gr
 GDEM adapter: full flow ran on CPU (Cora, ratio 0.25, tiny epochs) with the real original agent/feat_init/dataset/utils code, using test-only shims for .cuda(), torch_sparse, deeprobust and stub model files. Not run on a GPU.
 Cora, CiteSeer, PubMed, skeleton with a dummy method (tests/test_skeleton.py). Photo/Computers/CS/Physics, Flickr, Reddit and
 OGB could not be downloaded from my sandbox (network allowlist), so those are untested on real data.
+
+
+## Methods
+`gdem` (methods/gdem), `gcgp` (methods/gcgp: structure-learning variant, see its DOCUMENTATION.md).

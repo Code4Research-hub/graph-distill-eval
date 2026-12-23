@@ -16,6 +16,7 @@ from dataset_loader import DatasetError, default_root, load_dataset
 from downstream.base import EvalError, TASKS, save_result
 import downstream.nc.task  # noqa: F401  (registers 'nc')
 import downstream.clustering.task  # noqa: F401  (registers 'clustering')
+import downstream.linkpred.task  # noqa: F401  (registers 'linkpred')
 
 
 def main(argv=None):
@@ -28,6 +29,11 @@ def main(argv=None):
     p.add_argument("--node-mode", default="heldout", choices=["heldout", "all", "split"])
     p.add_argument("--heldout-frac", type=float, default=0.20)
     p.add_argument("--heldout-seed", type=int, default=0)
+    p.add_argument("--lp-remove-edges", action="store_true",
+                   help="same flag as distill.py: the graph had its val/test edges removed before distillation")
+    p.add_argument("--lp-val-frac", type=float, default=0.05)
+    p.add_argument("--lp-test-frac", type=float, default=0.10)
+    p.add_argument("--lp-edge-seed", type=int, default=0)
     p.add_argument("--root", default=None)
     p.add_argument("--out", default="results")
     p.add_argument("--models", nargs="+", default=["GCN", "GAT", "GIN"], help="nc only")
@@ -41,18 +47,24 @@ def main(argv=None):
         p.error("need --method and --ratio, or --full")
     try:
         real = load_dataset(a.dataset, root=a.root or default_root(), node_mode=a.node_mode,
-                            heldout_frac=a.heldout_frac, heldout_seed=a.heldout_seed)
+                            heldout_frac=a.heldout_frac, heldout_seed=a.heldout_seed,
+                            lp_remove_edges=a.lp_remove_edges, lp_val_frac=a.lp_val_frac,
+                            lp_test_frac=a.lp_test_frac, lp_edge_seed=a.lp_edge_seed)
     except DatasetError as e:
         print(f"[evaluate] dataset error: {type(e).__name__}: {e}", file=sys.stderr)
         return 2
     task = TASKS[a.task]()
     import json
     from downstream.clustering.task import ClusteringConfig
+    from downstream.linkpred.task import LinkPredConfig
     from downstream.nc.task import NCConfig
     extra = json.loads(a.task_kwargs) if a.task_kwargs else {}
     if a.task == "nc":
         cfg = NCConfig(models=tuple(a.models), epochs=a.epochs, eval_seeds=tuple(range(a.eval_seeds)),
                        allow_leaky=a.allow_leaky, **extra)
+    elif a.task == "linkpred":
+        cfg = LinkPredConfig(eval_seeds=tuple(range(a.eval_seeds)), val_frac=a.lp_val_frac, test_frac=a.lp_test_frac,
+                             edge_seed=a.lp_edge_seed, **extra)
     else:
         cfg = ClusteringConfig(eval_seeds=tuple(range(a.eval_seeds)), allow_leaky=a.allow_leaky, **extra)
     try:
@@ -73,6 +85,10 @@ def main(argv=None):
     if res["status"] == "ok" and a.task == "nc":
         for m, r in res["models"].items():
             print(f"[{a.task}] {tag} {m}: test acc {r['test_acc_mean']:.4f} +- {r['test_acc_std']:.4f}")
+    elif res["status"] == "ok" and a.task == "linkpred":
+        s = res["scores"]
+        print(f"[{a.task}] {tag}: AUC {s['auc_mean']:.4f} +- {s['auc_std']:.4f} AP {s['ap_mean']:.4f}"
+              + (" (LEAKY: distilled from the full graph)" if res.get("leaky") else ""))
     elif res["status"] == "ok":
         s = res["scores"]
         print(f"[{a.task}] {tag}: ACC {s['acc_mean']:.4f} NMI {s['nmi_mean']:.4f} ARI {s['ari_mean']:.4f} "

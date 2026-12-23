@@ -154,6 +154,9 @@ class BaseDistiller(abc.ABC):
         info.update(n_syn_achieved=n, ratio_achieved=n / data.num_nodes, size=size, real_size=data.meta["size"],
                     **ratios)
         info["n_syn_gap"] = n - info["n_syn_requested"]
+        info.update(num_nodes=int(n), num_edges=int(size["num_edges"]),
+                    lp_edges_removed=bool(data.meta.get("lp_edges_removed", False)),
+                    edge_split_hash=data.meta.get("edge_split_hash"))       # printed by distill.py
         out.meta = {**info, "num_nodes": int(n), "num_edges": size["num_edges"],
                     "orig_num_nodes": int(data.num_nodes), "orig_num_edges": int(data.meta["num_edges"])}
         return out

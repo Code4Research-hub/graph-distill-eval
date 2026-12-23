@@ -72,7 +72,7 @@ class NodeClustering:
                     base["hp_warning"] = "physics/pubmed share 4 identical values in the authors' file (unconfirmed)"
                 dev = torch.device(cfg.device)
                 n_cluster = real.num_classes
-                real_x = apply_feature_norm(real.x, base["_info"]).float().to(dev)
+                real_x = apply_feature_norm(real.x, base["_info"], real.edge_index).float().to(dev)
                 real_ei = real.edge_index.to(dev)
                 if train_gr is None:                                       # full-graph baseline
                     tx, tei, tew, normalized = real_x, real_ei, None, False

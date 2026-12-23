@@ -139,7 +139,7 @@ class NodeClassification:
         t0 = time.time()
         try:
             dev = cfg.device
-            real_g = _graph(apply_feature_norm(real.x, info), real.edge_index, None, real.y, dev, False)
+            real_g = _graph(apply_feature_norm(real.x, info, real.edge_index), real.edge_index, None, real.y, dev, False)
             ew = getattr(distilled, "edge_weight", None)
             train_g = _graph(distilled.x, distilled.edge_index, ew, distilled.y, dev,
                              bool(getattr(distilled, "edge_weight_is_normalized", False)),
@@ -165,7 +165,7 @@ class NodeClassification:
         base["feat_norm"] = mode
         t0 = time.time()
         try:
-            g = _graph(apply_feature_norm(real.x, info), real.edge_index, None, real.y, cfg.device, False)
+            g = _graph(apply_feature_norm(real.x, info, real.edge_index), real.edge_index, None, real.y, cfg.device, False)
             res = {}
             for m in cfg.models:
                 hid = cfg.hidden or default_hidden(real.name)
