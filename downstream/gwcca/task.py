@@ -77,6 +77,7 @@ def candidate_adjacency(g):
     stats = {"off_diagonal_entries": int(coo.nnz), "negative_entries": int(neg.sum()),
              "negative_fraction": float(neg.mean()) if coo.nnz else 0.0,
              "min_weight": float(coo.data.min()) if coo.nnz else 0.0, "max_weight": float(coo.data.max()) if coo.nnz else 0.0,
+             "isolated_nodes": int(((abs(off) + abs(off.T)).sum(1).A1 == 0).sum()),
              "directed": _is_directed(off), "density": float(coo.nnz / max(n * (n - 1), 1)),
              "weights_all_equal": bool(coo.nnz == 0 or np.allclose(coo.data, coo.data[0])),
              "edge_weight_is_normalized": bool(getattr(g, "edge_weight_is_normalized", False))}
@@ -156,6 +157,9 @@ class Gwcca:
                    "graph": st, "real_gap": {d: ev.gap(d) for d in cfg.ds}, "notes": []}
             if base["small_graph_unreliable"]:
                 res["notes"].append(f"n_syn={n} < {cfg.min_nodes}: scores unreliable in the evaluator's own tests; do not rank on them")
+            if st["isolated_nodes"] > n / 2:
+                res["notes"].append(f"{st['isolated_nodes']} of {n} synthetic nodes have no edge (nnz off-diagonal {st['off_diagonal_entries']}): "
+                                    f"the score rests on very few edges; read it against the references")
             variants = {}
             if st["negative_entries"] == 0:
                 variants["native"] = off
