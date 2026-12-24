@@ -58,3 +58,9 @@ OGB could not be downloaded from my sandbox (network allowlist), so those are un
 
 ## Methods
 `gdem` (methods/gdem), `gcgp` (methods/gcgp: structure-learning variant, see its DOCUMENTATION.md).
+
+
+## Optional GNN-free score (`--task gwcca`)
+`python evaluate.py --task gwcca --dataset cora --method gcgp --ratio 0.01` scores a saved distilled graph with the GW-CCA evaluator (S1/S2)
+beside scrambled / shuffled / random-node / coarsening references of the same size. See `downstream/gwcca/DOCUMENTATION.md`
+(feature space, edge direction, negative-weight and small-graph handling). It changes nothing in distillation or the other tasks.

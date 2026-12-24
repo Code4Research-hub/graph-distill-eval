@@ -45,10 +45,11 @@ def test_distill_then_evaluate_cli():
         assert evaluate.main(["--task", "nc", "--method", "zz_e2e", "--ratio", "0.01", "--models", "GCN", "--epochs", "3"] + common) == 0
         kw = json.dumps({"epochs_p1": 3, "epochs_p2": 3, "overrides": {"hidden_dim": 32}})
         assert evaluate.main(["--task", "clustering", "--method", "zz_e2e", "--ratio", "0.01", "--task-kwargs", kw] + common) == 0
+        assert evaluate.main(["--task", "gwcca", "--method", "zz_e2e", "--ratio", "0.01", "--task-kwargs", '{"ds": [4], "coarsening": false}'] + common) == 0
         assert evaluate.main(["--task", "nc", "--full", "--models", "GCN", "--epochs", "3"] + common) == 0
         assert evaluate.main(["--task", "clustering", "--full", "--task-kwargs", kw] + common) == 0
         files = glob.glob(os.path.join(res, "*", "*.json"))
-        assert len(files) == 4, files
+        assert len(files) == 5, files
         for f in files:
             assert json.load(open(f))["status"] == "ok", f
     finally:

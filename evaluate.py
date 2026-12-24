@@ -17,6 +17,11 @@ from downstream.base import EvalError, TASKS, save_result
 import downstream.nc.task  # noqa: F401  (registers 'nc')
 import downstream.clustering.task  # noqa: F401  (registers 'clustering')
 import downstream.linkpred.task  # noqa: F401  (registers 'linkpred')
+import downstream.gwcca.task  # noqa: F401  (registers 'gwcca', optional GNN-free score)
+
+
+def pm(s, k):
+    return f"{s[k + '_mean']:.4f}±{s[k + '_std']:.4f}"
 
 
 def main(argv=None):
@@ -56,12 +61,15 @@ def main(argv=None):
     task = TASKS[a.task]()
     import json
     from downstream.clustering.task import ClusteringConfig
+    from downstream.gwcca.task import GwccaConfig
     from downstream.linkpred.task import LinkPredConfig
     from downstream.nc.task import NCConfig
     extra = json.loads(a.task_kwargs) if a.task_kwargs else {}
     if a.task == "nc":
         cfg = NCConfig(models=tuple(a.models), epochs=a.epochs, eval_seeds=tuple(range(a.eval_seeds)),
                        allow_leaky=a.allow_leaky, **extra)
+    elif a.task == "gwcca":
+        cfg = GwccaConfig(n_ref_seeds=a.eval_seeds, allow_leaky=a.allow_leaky, **extra)
     elif a.task == "linkpred":
         cfg = LinkPredConfig(eval_seeds=tuple(range(a.eval_seeds)), val_frac=a.lp_val_frac, test_frac=a.lp_test_frac,
                              edge_seed=a.lp_edge_seed, **extra)
@@ -85,14 +93,23 @@ def main(argv=None):
     if res["status"] == "ok" and a.task == "nc":
         for m, r in res["models"].items():
             print(f"[{a.task}] {tag} {m}: test acc {r['test_acc_mean']:.4f} +- {r['test_acc_std']:.4f}")
+    elif res["status"] == "ok" and a.task == "gwcca":
+        for vn, v in res["variants"].items():
+            for d in res["ds"]:
+                r = v["references"]
+                print(f"[gwcca] {tag} [{vn}] d={d}: S2 {v['scores'][d]['S2']:.3f} S1 {v['scores'][d]['S1']:.3f} | S2 refs: "
+                      + " ".join(f"{k}={r[k][d]['S2_mean']:.3f}" for k in r)
+                      + (" | UNRELIABLE (n_syn<%d)" % res["min_nodes"] if res["small_graph_unreliable"] else ""))
+        for note in res["notes"]:
+            print(f"[gwcca] note: {note}")
     elif res["status"] == "ok" and a.task == "linkpred":
         s = res["scores"]
-        print(f"[{a.task}] {tag}: AUC {s['auc_mean']:.4f} +- {s['auc_std']:.4f} AP {s['ap_mean']:.4f}"
+        print(f"[{a.task}] {tag}: AUC {pm(s, 'auc')} AP {pm(s, 'ap')}"
               + (" (LEAKY: distilled from the full graph)" if res.get("leaky") else ""))
     elif res["status"] == "ok":
         s = res["scores"]
-        print(f"[{a.task}] {tag}: ACC {s['acc_mean']:.4f} NMI {s['nmi_mean']:.4f} ARI {s['ari_mean']:.4f} "
-              f"F1 {s['f1_mean']:.4f} Q {s['modularity_mean']:.4f} (config {res['config_source']})")
+        print(f"[{a.task}] {tag}: ACC {pm(s, 'acc')} NMI {pm(s, 'nmi')} ARI {pm(s, 'ari')} "
+              f"F1 {pm(s, 'f1')} Q {pm(s, 'modularity')} (config {res['config_source']}; {len(s['runs'])} seeds)")
     else:
         print(f"[{a.task}] {tag}: {res['status']}")
     return 0
