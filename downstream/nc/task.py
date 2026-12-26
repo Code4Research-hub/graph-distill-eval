@@ -24,6 +24,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
+from common.lightgnn import RealOps, get_ops
 from common.features import apply_feature_norm, default_mode, fit_feature_norm
 from ..base import EvalError, is_oom, oom_result, register
 from .models import MODELS, default_hidden
@@ -41,6 +42,7 @@ class NCConfig:
     val_seed: int = 0
     allow_leaky: bool = False
     device: str = "cuda" if torch.cuda.is_available() else "cpu"
+    light_inference: bool = True   # real-graph forward as sparse products (common/lightgnn.py), same maths, no per-edge vectors
 
 
 def make_eval_sets(real, cfg: NCConfig):
@@ -69,6 +71,21 @@ def _graph(x, ei, ew, y, dev, normalized, y_soft=None):
                 normalized=normalized, y_soft=None if y_soft is None else y_soft.to(dev))
 
 
+_CHECKED = set()
+
+
+def _real_forward(model, real_g):
+    ops = real_g.get("ops")
+    if ops is None:
+        return model(real_g["x"], real_g["ei"], None, normalized=False)
+    key = (type(model).__name__, id(ops))
+    if key not in _CHECKED:                                   # once per model type and graph: light == PyG on a small subgraph
+        RealOps.verify(lambda sub, xs: model.forward_real(xs, sub), lambda xs, ei: model(xs, ei, None, normalized=False),
+                       real_g["x"][:400], real_g["ei"], real_g["x"].size(0), real_g["x"].device)
+        _CHECKED.add(key)
+    return model.forward_real(real_g["x"], ops)
+
+
 def _fit(model_name, train_g, real_g, loss_idx, val_idx, test_idx, nclasses, hidden, cfg, seed):
     torch.manual_seed(seed)
     dev = cfg.device
@@ -88,14 +105,14 @@ def _fit(model_name, train_g, real_g, loss_idx, val_idx, test_idx, nclasses, hid
         opt.step()
         model.eval()
         with torch.no_grad():
-            out = model(real_g["x"], real_g["ei"], None, normalized=False)
+            out = _real_forward(model, real_g)
             acc = (out[val_idx].argmax(1) == real_g["y"][val_idx]).float().mean().item()
         if acc > best_val:
             best_val, best_ep, weights = acc, ep, copy.deepcopy(model.state_dict())
     model.load_state_dict(weights)
     model.eval()
     with torch.no_grad():
-        out = model(real_g["x"], real_g["ei"], None, normalized=False)
+        out = _real_forward(model, real_g)
         test_acc = (out[test_idx].argmax(1) == real_g["y"][test_idx]).float().mean().item()
     return {"seed": seed, "test_acc": test_acc, "val_acc": best_val, "best_epoch": best_ep}
 
@@ -140,6 +157,8 @@ class NodeClassification:
         try:
             dev = cfg.device
             real_g = _graph(apply_feature_norm(real.x, info, real.edge_index), real.edge_index, None, real.y, dev, False)
+            if cfg.light_inference:
+                real_g["ops"] = get_ops(real.edge_index, real.num_nodes, dev)
             ew = getattr(distilled, "edge_weight", None)
             train_g = _graph(distilled.x, distilled.edge_index, ew, distilled.y, dev,
                              bool(getattr(distilled, "edge_weight_is_normalized", False)),
@@ -166,6 +185,8 @@ class NodeClassification:
         t0 = time.time()
         try:
             g = _graph(apply_feature_norm(real.x, info, real.edge_index), real.edge_index, None, real.y, cfg.device, False)
+            if cfg.light_inference:
+                g["ops"] = get_ops(real.edge_index, real.num_nodes, cfg.device)
             res = {}
             for m in cfg.models:
                 hid = cfg.hidden or default_hidden(real.name)

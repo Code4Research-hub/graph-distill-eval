@@ -68,3 +68,17 @@ beside scrambled / shuffled / random-node / coarsening references of the same si
 ## Method: CGC
 `python distill.py --dataset cora --method cgc --ratio 0.01` (needs `pip install faiss-cpu`; CPU, seconds). Graph-generating CGC only.
 See `methods/cgc/DOCUMENTATION.md` (ratio/budget translation, feature space, borrowed hyper-parameters, code-vs-paper checks, edge counts).
+
+
+## Memory-light evaluation on big real graphs (`common/lightgnn.py`)
+All three tasks train on the (small) distilled graph and then run the GNN on the FULL real graph. PyG builds one message vector per edge
+for that (Reddit, hidden 1024: 438 GiB). The real-graph forward now uses sparse products instead (GCN, GIN: one sparse matmul; GAT with one
+head: a sparse matmul whose values are scalar attention coefficients), same weights, same maths (differences ~1e-6). On by default; every
+task config has `light_inference` (set False for the old PyG path). A once-per-graph self-check compares it with the PyG forward on a
+400-node subgraph and stops with an error if they ever differ (e.g. a PyG version change). Link-prediction decoding is chunked.
+Reddit-size synthetic pass on 4 CPU cores (233k nodes, 115M directed edges, hidden 1024, 41 classes): GCN 1.3 s, GIN 1.4 s, GAT 19 s,
+host RAM peak 8 to 11.5 GB. Not run on a GPU. Training the FULL-graph baseline on Reddit still needs per-edge vectors and is out of scope.
+**Clustering fix found on the way:** a DiffClus model trained on a normalised-weight graph (GDEM-type, `edge_weight_is_normalized`) had its
+convs switched to `normalize=False`, and that setting leaked into the embedding of the REAL graph (raw neighbour sums, no self loops).
+`embed_real` now always uses GCN normalisation. Clustering scores of GDEM-type graphs computed before this change are affected; NC and
+link prediction already set normalisation correctly. Unweighted graphs (GCGP, CGC) are unchanged.

@@ -30,6 +30,9 @@ class GCN(nn.Module):
         h = F.relu(self.l1(x, edge_index, edge_weight))
         return self.l2(h, edge_index, edge_weight)
 
+    def forward_real(self, x, ops):                 # memory-light inference on the real graph (common/lightgnn.py)
+        return ops.gcn(self.l2, F.relu(ops.gcn(self.l1, x, base=True)))
+
 
 class GAT(nn.Module):
     def __init__(self, indim, outdim, *, hidim=128):
@@ -40,6 +43,9 @@ class GAT(nn.Module):
     def forward(self, x, edge_index, edge_weight=None, normalized=False):
         return self.l2(F.relu(self.l1(x, edge_index)), edge_index)
 
+    def forward_real(self, x, ops):
+        return ops.gat(self.l2, F.relu(ops.gat(self.l1, x)))
+
 
 class GIN(nn.Module):
     def __init__(self, indim, outdim, *, hidim=128):
@@ -49,6 +55,9 @@ class GIN(nn.Module):
 
     def forward(self, x, edge_index, edge_weight=None, normalized=False):
         return self.l2(F.relu(self.l1(x, edge_index)), edge_index)
+
+    def forward_real(self, x, ops):
+        return ops.gin(self.l2, F.relu(ops.gin(self.l1, x, base=True)))
 
 
 MODELS = {"GCN": GCN, "GAT": GAT, "GIN": GIN}

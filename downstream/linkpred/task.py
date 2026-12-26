@@ -26,6 +26,7 @@ from sklearn.metrics import average_precision_score, roc_auc_score
 from torch_geometric.nn import GCNConv
 
 from common.edges import make_edge_split, train_graph_edges
+from common.lightgnn import RealOps, get_ops
 from common.features import apply_feature_norm, default_mode, fit_feature_norm
 from ..base import EvalError, is_oom, oom_result, register
 
@@ -44,6 +45,7 @@ class LinkPredConfig:
     edge_seed: int = 0
     device: str = "cuda" if torch.cuda.is_available() else "cpu"
     allow_leaky: bool = True            # LP on a graph distilled from the FULL graph is reported, flagged leaky
+    light_inference: bool = True        # real-graph encode as sparse products (common/lightgnn.py), same maths, no per-edge vectors
     extra: dict = field(default_factory=dict)
 
 
@@ -61,8 +63,13 @@ class LPModel(torch.nn.Module):
         return self.conv2(x, ei, ew)
 
     @staticmethod
-    def decode(z, ei):
-        return (z[ei[0]] * z[ei[1]]).sum(-1)
+    def decode(z, ei, chunk=2_000_000):
+        if ei.size(1) <= chunk:
+            return (z[ei[0]] * z[ei[1]]).sum(-1)
+        return torch.cat([(z[ei[0, i:i + chunk]] * z[ei[1, i:i + chunk]]).sum(-1) for i in range(0, ei.size(1), chunk)])
+
+    def encode_real(self, x, ops):                       # eval-mode encode on the real graph, memory-light (common/lightgnn.py)
+        return ops.gcn(self.conv2, F.relu(ops.gcn(self.conv1, x, base=True)))
 
 
 def edge_targets(edge_index, edge_weight, n):
@@ -137,6 +144,7 @@ class LinkPrediction:
             n_real = real.num_nodes
             real_ei = train_graph_edges(sp).to(dev)
             rx = apply_feature_norm(real.x, base["_info"], real_ei).float().to(dev)
+            ops = get_ops(real_ei, n_real, dev) if cfg.light_inference else None
             if train_gr is None:
                 tx, tei, tw, normalized = rx, real_ei, None, False
             else:
@@ -178,14 +186,14 @@ class LinkPrediction:
                     if ep % cfg.eval_every == 0:
                         model.eval()
                         with torch.no_grad():
-                            zr = self._enc_real(model, rx, real_ei, n_real)
+                            zr = self._enc_real(model, rx, real_ei, n_real, ops)
                             va = _auc_ap(model, zr, sets["val_pos"], sets["val_neg"])[0]
                         if va > best:
                             best, best_state = va, {k: v.detach().clone() for k, v in model.state_dict().items()}
                 model.load_state_dict(best_state)
                 model.eval()
                 with torch.no_grad():
-                    zr = self._enc_real(model, rx, real_ei, n_real)
+                    zr = self._enc_real(model, rx, real_ei, n_real, ops)
                     auc, ap = _auc_ap(model, zr, sets["test_pos"], sets["test_neg"])
                 runs.append({"auc": auc, "ap": ap, "val_auc": best, "seed": s})
                 del model
@@ -198,9 +206,23 @@ class LinkPrediction:
         base.pop("_info")
         return {**base, "status": "ok", "seconds": time.time() - t0, "scores": _summ(runs)}
 
-    @staticmethod
-    def _enc_real(model, rx, real_ei, n):
+    _checked = set()
+
+    @classmethod
+    def _enc_real(cls, model, rx, real_ei, n, ops=None):
         """the REAL graph is an ordinary unweighted graph: GCN normalisation, whatever the distilled graph's weights were"""
+        if ops is not None:
+            if id(ops) not in cls._checked:                  # once per graph: light == PyG on a small subgraph
+                def pyg(xs, ei):
+                    c1, c2 = model.conv1.normalize, model.conv2.normalize
+                    model.conv1.normalize = model.conv2.normalize = True
+                    try:
+                        return model.encode(xs, ei, None)
+                    finally:
+                        model.conv1.normalize, model.conv2.normalize = c1, c2
+                RealOps.verify(lambda sub, xs: model.encode_real(xs, sub), pyg, rx[:400], real_ei, n, rx.device)
+                cls._checked.add(id(ops))
+            return model.encode_real(rx, ops)
         c1, c2 = model.conv1.normalize, model.conv2.normalize
         model.conv1.normalize = model.conv2.normalize = True
         try:

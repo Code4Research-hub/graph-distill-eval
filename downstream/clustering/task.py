@@ -26,6 +26,7 @@ import torch
 import torch.nn.functional as F
 from sklearn.cluster import KMeans
 
+from common.lightgnn import RealOps, get_ops
 from common.features import apply_feature_norm, default_mode, fit_feature_norm
 from ..base import (EvalError, check_same_node_sets, heldout_test_nodes, is_oom, oom_result, register)
 from . import adapter
@@ -44,6 +45,10 @@ class ClusteringConfig:
     n_layers: int = N_LAYERS
     overrides: dict = field(default_factory=dict)   # any hpo key, e.g. {"hidden_dim": 64, "knn_k": 5}
     device: str = "cuda" if torch.cuda.is_available() else "cpu"
+    light_inference: bool = True          # real-graph embedding as sparse products (common/lightgnn.py), same maths, no per-edge vectors
+
+
+_CHECKED = set()
 
 
 def _summ(runs, prefix=""):
@@ -74,6 +79,7 @@ class NodeClustering:
                 n_cluster = real.num_classes
                 real_x = apply_feature_norm(real.x, base["_info"], real.edge_index).float().to(dev)
                 real_ei = real.edge_index.to(dev)
+                ops = get_ops(real.edge_index, real.num_nodes, dev) if cfg.light_inference else None
                 if train_gr is None:                                       # full-graph baseline
                     tx, tei, tew, normalized = real_x, real_ei, None, False
                 else:
@@ -95,7 +101,11 @@ class NodeClustering:
                     model, last = adapter.train_model(orig, W, tx, tei, tew, cand, n_cluster, s, hp, cfg.epochs_p1,
                                                       cfg.epochs_p2, cfg.n_layers, dev, normalized)
                     with torch.no_grad():
-                        h = model.embed(real_x, real_ei)                   # real graph, its own (unweighted) GCN norm
+                        if ops is not None and id(ops) not in _CHECKED:   # once per graph: light == PyG on a small subgraph
+                            RealOps.verify(lambda sub, xs: model.embed_real(xs, sub), lambda xs, ei: model.embed_real(xs, ei),
+                                           real_x[:400], real_ei, real.num_nodes, real_x.device)
+                            _CHECKED.add(id(ops))
+                        h = model.embed_real(real_x, ops if ops is not None else real_ei)   # real graph, its own (unweighted) GCN norm
                         centre = model.soft_assignment(h).argmax(-1).cpu().numpy()
                     Z = F.normalize(h, dim=1).cpu().numpy()
                     kmeans = KMeans(n_clusters=n_cluster, n_init=10, random_state=s).fit_predict(Z)

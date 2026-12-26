@@ -27,6 +27,8 @@ import torch.nn.functional as F
 from sklearn.cluster import KMeans
 from torch_geometric.utils import dropout_edge
 
+from common.lightgnn import RealOps
+
 ORIG = Path(__file__).parent / "original_diffclus"
 
 
@@ -65,8 +67,27 @@ def make_model_class(orig):
                         c.normalize = False
 
         @torch.no_grad()
+        def embed_real(self, x, ei):
+            """embedding of the REAL graph: an ordinary unweighted graph, so GCN normalisation + self loops ALWAYS, even when this model
+            was trained on a graph whose weights are already the propagation operator (normalize=False on its convs)."""
+            convs = list(self.online_encoder.convs)
+            saved = [c.normalize for c in convs]
+            for c in convs:
+                c.normalize = True
+            try:
+                return self.embed(x, ei)
+            finally:
+                for c, v in zip(convs, saved):
+                    c.normalize = v
+
+        @torch.no_grad()
         def embed(self, x, ei, ew=None):
             self.eval()
+            if isinstance(ei, RealOps):                               # real graph, memory-light (common/lightgnn.py)
+                enc = self.online_encoder
+                for i, (conv, bn, act) in enumerate(zip(enc.convs, enc.bns, enc.acts)):
+                    x = act(bn(ei.gcn(conv, x, base=(i == 0))))
+                return x.detach()
             return _enc(self.online_encoder, x, ei, ew).detach()
 
         def phase1_loss(self, x1, ei1, x2, ei2, ew1=None, ew2=None):
