@@ -89,3 +89,9 @@ link prediction already set normalisation correctly. Unweighted graphs (GCGP, CG
 mini-batches of ~20k nodes (`pip install pymetis`), embeds the whole graph with the memory-light inference, and uses EXTRAPOLATED settings
 (median of the pubmed/computers/cs/physics tuned values; not tuned). Distilled graphs keep the original full-batch trainer and use the same values.
 Options via `--task-kwargs`, e.g. `'{"batch_nodes": 20000, "parts_per_batch": 4, "minibatch": "auto"}'`. See `downstream/clustering/DOCUMENTATION.md`.
+
+## DeepCGC
+`--method deepcgc` (Gao et al., TKDE 2026; `methods/deepcgc/DOCUMENTATION.md`): structured variant only, originals unmodified, `pip install faiss-cpu pyyaml`.
+Hyper-parameters come from the authors' yaml (cora, citeseer, arxiv, flickr, reddit; nearest native size, `borrowed` unless within 10 %) or the argparse
+defaults (other datasets, flagged). The original's two `exit(0)` calls are reported as `NO_CONFIG`, never as success. Its structured graphs are
+(nearly) edgeless; check `graph.undirected_edges` in the json.
