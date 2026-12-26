@@ -32,16 +32,39 @@ Final step: KMeans on the final embeddings. No label is used for training or sel
    Weights are ignored by the approximate pool's structural candidate search.
 
 ## Config
-`configs.py`: authors' values are read from `original_diffclus/configs/hpo_best_params.py` (cora, citeseer, pubmed, photo, computers,
-cs, physics); Flickr borrows pubmed, ogbn-arxiv / Reddit / ogbn-products borrow physics (a guess; flagged `config_tuned=False`).
-Budget: 1000 + 500 epochs, 2 layers (`scripts/run.py` defaults). Caveats stored in each result: the tuned values were tuned on full real graphs,
-not on distilled graphs; physics and pubmed share four identical values (momentum, drop_edge_p_2, drop_feat_p_2, coassign_floor_mult), which the authors'
-file says was never confirmed (kept as given).
+`configs.py`: authors' values are read from `original_diffclus/configs/hpo_best_params.py` (cora, citeseer, pubmed, photo, computers, cs, physics).
+Budget: 1000 + 500 optimiser steps, 2 layers (`scripts/run.py` defaults). Caveats stored in each result: the tuned values were tuned on full real
+graphs, not on distilled graphs; physics and pubmed share four identical values (momentum, drop_edge_p_2, drop_feat_p_2, coassign_floor_mult),
+which the authors' file says was never confirmed (kept as given).
 
-## Paper vs code (not resolved here; the code is followed)
-Paper: target encoder starts as a copy of the online encoder and the momentum grows toward 1. Code: the target is re-initialised
-(`reset_parameters`) and `train.py` uses a constant momentum. Needs the authors' (the user's) decision.
+### Extrapolated settings for flickr, ogbn-arxiv, reddit, ogbn-products (rule fixed 2026-12-26, before any score on them; no tuning)
+Shashwat's rule: no tuning; because the big graphs are trained on ~20k-node mini-batches, use values extrapolated from the tuned graphs of that
+size. Implemented as: base group {pubmed 19.7k, computers 13.8k, cs 18.3k, physics 34.5k nodes}; each key = the median of the DISTINCT values of
+the group (the pubmed/physics tie counts once), integer keys rounded. Result (identical for the four datasets and for original AND distilled
+graphs): hidden 128, ppr_hops 5, knn_k 20, ppr_alpha 0.243, temp 0.287, momentum 0.941, neighbor_weight 0.234, coassign_floor_mult 1.58,
+lr_p1 3.9e-4, lr_p2 2.5e-3, drop_edge 0.22 / 0.49, drop_feat 0.31 / 0.20. Results carry `config_source = extrapolated:median(...)`,
+`config_tuned = false`, `config_extrapolated = true`.
+Not adjusted, and a known guess: the number of clusters (40/41/47 vs at most 15 in the tuned graphs). `coassign_floor_mult` already works relative to
+1/K; `temp` has no principled rescaling. Training length is kept at 1000 + 500 optimiser steps (one step = one batch), so a node is seen
+steps x batch/N times: arxiv ~118 passes, flickr ~224, reddit ~86, products ~8 (the weakest case, flagged).
+**Out of date:** any clustering result on these four datasets saved before 2026-12-26 used the old single-donor values (flickr: pubmed; the
+others: physics; `config_source = borrowed:*`); rerun them. Nothing else changes (the seven tuned datasets are untouched).
 
-## Known limits
-Full-batch: large graphs (Reddit, ogbn-products) will OOM and are reported as OOM. GAT/GIN-style edge-weight handling is not an issue
-here (GCN only). 5 eval seeds x 1500 steps per graph; `--task-kwargs '{"epochs_p1":100}'` for quick checks.
+## Mini-batch training for the full-graph baseline (`--task clustering --full`, big datasets only)
+Distilled graphs keep the original full-batch trainer. For the REAL graph of flickr / ogbn-arxiv / reddit / ogbn-products (`minibatch="auto"`;
+`"on"` forces it on any dataset, `"off"` disables it) `minibatch.py` trains on partition mini-batches (Cluster-GCN, stochastic multiple partitions):
+METIS (`pip install pymetis`; cached under `partitions/`) splits the graph into parts of batch_nodes / parts_per_batch nodes (default 20,000 / 4 =
+5,000), each step takes q random parts (a shuffled pass over all parts, so every node is used once per pass), and the batch is the SUBGRAPH INDUCED
+by their union. Both phases then run unchanged on the batch as if it were a small full graph: augmentations, the authors' EXACT candidate pool
+(batch <= 20k, their own exact/approximate threshold), dual gates, diversity and smoothing terms. Cluster centres are initialised by KMeans on the
+embeddings of ALL nodes (memory-light inference, `common/lightgnn.py`), and the final embedding of all nodes + KMeans is the task's usual one.
+KMeans is fitted on a seeded random subsample above `kmeans_max_fit` (300k nodes; only ogbn-products) and the rest assigned to the nearest centre
+(`kmeans_fit_rows` in the result).
+Why this and not neighbour sampling or random node batches: Phase 2 needs a node, its neighbours and its candidate partners in one batch, and
+the gates use per-node similarity statistics over the candidates; METIS parts keep neighbourhoods together (Cora: ~80 % of edges stay inside 8 parts, a
+random split keeps ~1/8), sampled batches mostly would not. Dink-Net (ICML 2023), the scalable deep-graph-clustering reference, trains on
+shuffled node mini-batches, but its losses are batch-local by construction. Cluster-GCN itself was not tuned for this method.
+Reported under `minibatch`: scheme, n_parts, parts per batch, intra-part edge fraction, mean batch nodes/edges/pool edges, steps, passes over the nodes,
+seconds per phase, `tuned_for_this_batching: false`. What differs from full-batch (and cannot be removed): BatchNorm, gate and pool statistics are per batch, and
+edges between parts that are never in the same batch are not used in training (they are used at inference).
+Needs `pip install pymetis` (CGC separately needs faiss-cpu).

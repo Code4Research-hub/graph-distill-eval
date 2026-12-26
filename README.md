@@ -82,3 +82,10 @@ host RAM peak 8 to 11.5 GB. Not run on a GPU. Training the FULL-graph baseline o
 convs switched to `normalize=False`, and that setting leaked into the embedding of the REAL graph (raw neighbour sums, no self loops).
 `embed_real` now always uses GCN normalisation. Clustering scores of GDEM-type graphs computed before this change are affected; NC and
 link prediction already set normalisation correctly. Unweighted graphs (GCGP, CGC) are unchanged.
+
+
+## Clustering baseline on the big datasets (mini-batch DiffClus)
+`python evaluate.py --task clustering --full --dataset reddit` (also flickr, ogbn-arxiv, ogbn-products) trains DiffClus on METIS partition
+mini-batches of ~20k nodes (`pip install pymetis`), embeds the whole graph with the memory-light inference, and uses EXTRAPOLATED settings
+(median of the pubmed/computers/cs/physics tuned values; not tuned). Distilled graphs keep the original full-batch trainer and use the same values.
+Options via `--task-kwargs`, e.g. `'{"batch_nodes": 20000, "parts_per_batch": 4, "minibatch": "auto"}'`. See `downstream/clustering/DOCUMENTATION.md`.
