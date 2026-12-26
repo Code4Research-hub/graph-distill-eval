@@ -103,6 +103,7 @@ class PartBatcher:
         self.nptr[1:] = torch.cumsum(torch.bincount(part, minlength=self.P), 0)
         self.part = part
         self._queue = []
+        self.trimmed = 0
         self.intra_edge_frac = float((ps == part[ei[1]]).float().mean()) if ei.size(1) else 1.0
 
     def next_parts(self):
@@ -122,6 +123,21 @@ class PartBatcher:
         ei = torch.stack([ls[keep], ld[keep]])
         return nodes.to(dev), ei.to(dev)
 
+    def next_batch(self, dev, max_edges=None):
+        """Next batch; if the induced subgraph has more than max_edges edges (dense graphs such as Reddit: GNN memory is ~ edges x hidden),
+        the later half of its parts is put back at the front of the queue and the batch is rebuilt, until it fits (or one part is left).
+        Every part is still visited once per pass; only the batch composition changes."""
+        parts = self.next_parts()
+        while True:
+            nodes, ei = self.build(parts, "cpu")
+            if max_edges is None or ei.size(1) <= max_edges or len(parts) == 1:
+                break
+            k = max(1, len(parts) // 2)
+            self._queue = parts[k:] + self._queue
+            parts = parts[:k]
+            self.trimmed += 1
+        return nodes.to(dev), ei.to(dev), len(parts)
+
 
 # ------------------------------------------------------------------------------------------------ training
 def fit_centres(Z, k, seed, n_init, max_fit):
@@ -135,11 +151,12 @@ def fit_centres(Z, k, seed, n_init, max_fit):
 
 
 def train_model_minibatch(orig, WModel, x, batcher, ops, n_clusters, seed, hp, epochs_p1, epochs_p2, n_layers, dev,
-                          kmeans_n_init=10, kmeans_max_fit=300_000):
+                          kmeans_n_init=10, kmeans_max_fit=300_000, max_batch_edges=None):
     """Same steps as adapter.train_model (= original train_diffclus), each on a partition batch. x: all node features on dev."""
     orig.utils.set_seed(seed)
     batcher.rng = np.random.default_rng(seed)
     batcher._queue = []
+    batcher.trimmed = 0
     model = WModel(in_dim=x.size(1), hidden_dim=hp["hidden_dim"], n_clusters=n_clusters, n_layers=n_layers, momentum=hp["momentum"],
                    temp=hp["temp"], coassign_floor_mult=hp["coassign_floor_mult"], neighbor_weight=hp["neighbor_weight"]).to(dev)
 
@@ -156,7 +173,7 @@ def train_model_minibatch(orig, WModel, x, batcher, ops, n_clusters, seed, hp, e
     stats = {"batch_nodes": [], "batch_edges": [], "pool_edges": []}
 
     def batch():
-        nodes, eib = batcher.build(batcher.next_parts(), dev)
+        nodes, eib, _ = batcher.next_batch(dev, max_batch_edges)
         stats["batch_nodes"].append(int(nodes.numel()))
         stats["batch_edges"].append(int(eib.size(1)))
         return x[nodes], eib
@@ -202,7 +219,8 @@ def train_model_minibatch(orig, WModel, x, batcher, ops, n_clusters, seed, hp, e
     mean = lambda v: float(np.mean(v)) if v else None
     n_all = x.size(0)
     info = {"steps_p1": epochs_p1, "steps_p2": epochs_p2, "mean_batch_nodes": mean(stats["batch_nodes"]),
-            "mean_batch_edges": mean(stats["batch_edges"]), "mean_pool_edges": mean(stats["pool_edges"]),
+            "mean_batch_edges": mean(stats["batch_edges"]), "max_batch_edges_seen": max(stats["batch_edges"]),
+            "max_batch_edges_budget": max_batch_edges, "batches_trimmed": batcher.trimmed, "mean_pool_edges": mean(stats["pool_edges"]),
             "pool_kind": "exact" if (mean(stats["batch_nodes"]) or 0) <= AUTO_POOL_MAX_NODES else "approx",
             "passes_over_nodes_p1": epochs_p1 * (mean(stats["batch_nodes"]) or 0) / n_all,
             "kmeans_init_fit_rows": fit_rows, "seconds_p1": t_p1, "seconds_p2": time.time() - t1}

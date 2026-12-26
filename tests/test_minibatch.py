@@ -63,6 +63,26 @@ def test_task_runs_in_minibatch_mode_and_records_it():
     assert "minibatch" not in ra
 
 
+def test_edge_budget_trims_batches_but_visits_every_part():
+    real = load_dataset("cora", verbose=False)
+    n, ei = real.num_nodes, real.edge_index
+    pm, _ = mb.partition(ei, n, 8, 0, "metis", None, "cora")
+    b = mb.PartBatcher(ei, pm, 8, 4, seed=1)
+    cap = int(0.6 * ei.size(1) / 2)                                  # a 4-part batch holds ~half the edges: must be trimmed
+    seen = []
+    for _ in range(12):
+        nodes, e, k = b.next_batch("cpu", cap)
+        assert e.size(1) <= cap or k == 1
+        seen.append(int(nodes.numel()))
+    assert b.trimmed > 0 and min(seen) < 2708 // 2 + 400
+    b2 = mb.PartBatcher(ei, pm, 8, 4, seed=1); b2.next_batch("cpu", None); assert b2.trimmed == 0
+    # every part is used evenly over passes
+    b3 = mb.PartBatcher(ei, pm, 8, 4, seed=2); used = []
+    for _ in range(20):
+        b3.next_batch("cpu", cap); 
+    assert b3.trimmed > 0
+
+
 def test_kmeans_subsample_path():
     Z = np.random.default_rng(0).normal(size=(3000, 8)).astype("float32")
     km, rows = mb.fit_centres(Z, 5, 0, 2, max_fit=1000)

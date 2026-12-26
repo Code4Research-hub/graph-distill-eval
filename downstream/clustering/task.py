@@ -49,6 +49,7 @@ class ClusteringConfig:
     minibatch: str = "auto"               # --full only: auto = partition mini-batches on flickr/ogbn-arxiv/reddit/ogbn-products, off, on (any dataset)
     batch_nodes: int = 20_000             # nodes per mini-batch (<= 20k keeps the authors' exact candidate pool)
     parts_per_batch: int = 4              # parts per batch (stochastic multiple partitions); part size = batch_nodes / parts_per_batch
+    max_batch_edges: int = 1_500_000      # edge budget per batch (dense graphs, e.g. Reddit: GNN memory ~ edges x hidden); None = no cap
     partition: str = "metis"              # metis (pip install pymetis) | random
     partition_cache: str = "partitions"
     kmeans_max_fit: int = 300_000         # KMeans (centre init and final) is fitted on a subsample above this many nodes
@@ -122,7 +123,8 @@ class NodeClustering:
                 for s in cfg.eval_seeds:
                     if use_mb:
                         model, last, mbi = minibatch.train_model_minibatch(orig, W, tx, batcher, ops, n_cluster, s, hp, cfg.epochs_p1,
-                                                                           cfg.epochs_p2, cfg.n_layers, dev, 10, cfg.kmeans_max_fit)
+                                                                           cfg.epochs_p2, cfg.n_layers, dev, 10, cfg.kmeans_max_fit,
+                                                                           cfg.max_batch_edges)
                         base["minibatch"].update(mbi)
                     else:
                         model, last = adapter.train_model(orig, W, tx, tei, tew, cand, n_cluster, s, hp, cfg.epochs_p1,

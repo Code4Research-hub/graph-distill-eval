@@ -68,3 +68,10 @@ Reported under `minibatch`: scheme, n_parts, parts per batch, intra-part edge fr
 seconds per phase, `tuned_for_this_batching: false`. What differs from full-batch (and cannot be removed): BatchNorm, gate and pool statistics are per batch, and
 edges between parts that are never in the same batch are not used in training (they are used at inference).
 Needs `pip install pymetis` (CGC separately needs faiss-cpu).
+
+### Edge budget per batch (added 2026-12-26 after a Reddit CUDA OOM)
+A batch of ~20k nodes is cheap on sparse graphs but not on Reddit (avg degree ~250 after METIS parts are unioned): GNN memory is ~ edges x hidden (4.16 GiB
+= 8.7M edges x 128 x 4 B). `max_batch_edges` (default 1.5M, `None` = off) trims a batch whose induced subgraph is over budget by putting the later half of its
+parts back at the front of the queue and rebuilding; each part is still visited once per pass, but batches get smaller (fewer nodes per step, so
+fewer passes over the nodes than the numbers above on Reddit). Reported: `max_batch_edges_seen`, `batches_trimmed`, `mean_batch_nodes`, `passes_over_nodes_*`.
+A single part above the budget cannot be split and is used as is (seen in `max_batch_edges_seen`). Lower it (e.g. `{"max_batch_edges": 800000}`) if a T4 still runs out.
