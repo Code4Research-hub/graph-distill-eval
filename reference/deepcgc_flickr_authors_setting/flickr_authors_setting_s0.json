@@ -1,0 +1,64 @@
+{
+ "budget": [
+  26,
+  43,
+  31,
+  24,
+  115,
+  17,
+  190
+ ],
+ "class_counts": [
+  2628,
+  4321,
+  3164,
+  2431,
+  11525,
+  1742,
+  18814
+ ],
+ "ot_refreshes": 3,
+ "empty_clusters": 0,
+ "graph": {
+  "nodes": 446,
+  "undirected_edges": 0,
+  "self_loops_in_original_output": 155,
+  "density": 0.0,
+  "isolated_nodes": 446,
+  "mean_degree": 0.0,
+  "zero_embedding_rows": 0,
+  "symmetric": true
+ },
+ "hp_source": {
+  "source": "config/flickr.yaml ratio:0.01 generate_adj:1",
+  "native_ratio_row": 0.01,
+  "native_n_syn": 446,
+  "n_syn": 446,
+  "tuned": true,
+  "borrowed": false
+ },
+ "hparams": {
+  "adj_T": 1.0,
+  "alpha": 1.0,
+  "epsilon": 0.07,
+  "ot_epochs": 40.0,
+  "update_iter": 4.0,
+  "warmup": 30.0,
+  "temperature": 0.1,
+  "delta": 1.0,
+  "noise_level": 0.5,
+  "weight_decay_ot": 0.0005,
+  "lr_ot": 0.0005,
+  "sigma": 0.1
+ },
+ "last_losses": {
+  "loss": 3.812709331512451,
+  "loss_kl": 9.205128299072385e-05,
+  "loss_ind": 0.028432324528694153
+ },
+ "seconds_distill": 98.25006031990051,
+ "seed": 0,
+ "n_syn": 446,
+ "setting": "authors' Flickr: train sub-graph, all its labels",
+ "wall_seconds": 98.87152028083801
+}

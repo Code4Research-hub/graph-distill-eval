@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import time
 from dataclasses import dataclass, field
-from typing import Sequence
+from typing import Optional, Sequence
 
 import numpy as np
 import torch
@@ -45,6 +45,8 @@ class LinkPredConfig:
     edge_seed: int = 0
     device: str = "cuda" if torch.cuda.is_available() else "cpu"
     allow_leaky: bool = True            # LP on a graph distilled from the FULL graph is reported, flagged leaky
+    time_limit: Optional[float] = None  # seconds for ONE evaluation (all seeds), None = no limit; exceeded -> status TIMEOUT (checked once per epoch)
+    time_limit_source: str = ""         # where the limit came from (stored in the result)
     light_inference: bool = True        # real-graph encode as sparse products (common/lightgnn.py), same maths, no per-edge vectors
     extra: dict = field(default_factory=dict)
 
@@ -103,6 +105,47 @@ def sample_negatives(k, n, pos_codes, gen):
     return torch.stack([got // n, got % n])
 
 
+DENSE_FRAC = 0.10                       # above this share of all ordered pairs being edges, negatives come from the listed non-edges
+MAX_LIST_PAIRS = 400_000_000            # n*n bools (<= 400 MB) for the one-off complement; bigger (and sparse) graphs keep the rejection sampler
+
+
+class NegPool:
+    """Negative sampling for the training graph, built once per evaluation.
+    * sparse graph (edge pairs <= DENSE_FRAC of n(n-1), or too big to list): `sample_negatives` unchanged (rejection sampling, same random stream,
+      so results are bit-identical to before);
+    * dense graph: the non-edges are listed ONCE (sorted ordered pairs u != v not in pos_codes). If k >= #non-edges every epoch uses all of them
+      (nothing to sample); otherwise k of them are drawn uniformly WITHOUT replacement each epoch. The old sampler, on dense graphs, needed up to
+      50 rejection rounds per epoch, each an isin against all edges, and could stop short of k."""
+
+    def __init__(self, n, pos_codes, k):
+        self.n, self.pos_codes, self.k = n, pos_codes, k
+        self.mode, self.pool = "rejection", None
+        if pos_codes.numel() > DENSE_FRAC * n * (n - 1) and n * n <= MAX_LIST_PAIRS:
+            mask = torch.ones(n * n, dtype=torch.bool)
+            mask[pos_codes] = False
+            mask[::n + 1] = False
+            pool = mask.nonzero().flatten()
+            del mask
+            self.mode = "all" if k >= pool.numel() else "subset"
+            self.pool = pool
+            self.n_nonedges = int(pool.numel())
+
+    def sampler(self, gen, dev, seed):
+        if self.mode == "rejection":
+            return lambda: sample_negatives(self.k, self.n, self.pos_codes, gen).to(dev)
+        n, pool = self.n, self.pool.to(dev)
+        if self.mode == "all":
+            neg = torch.stack([pool // n, pool % n])
+            return lambda: neg
+        g = torch.Generator(device=dev).manual_seed(int(seed))
+        k = self.k
+
+        def draw():
+            c = pool[torch.randperm(pool.numel(), device=dev, generator=g)[:k]]
+            return torch.stack([c // n, c % n])
+        return draw
+
+
 def _auc_ap(model, z, split_pos, split_neg):
     p, q = model.decode(z, split_pos), model.decode(z, split_neg)
     y = np.concatenate([np.ones(p.numel()), np.zeros(q.numel())])
@@ -116,6 +159,25 @@ def _summ(runs):
         a = np.array([r[k] for r in runs])
         out[k + "_mean"], out[k + "_std"] = float(a.mean()), float(a.std())
     return out
+
+
+def auto_time_limit(dataset, node_mode, n_seeds, out_dir, floor=60.0, fallback=1800.0, factor=1.0):
+    """(seconds, source). Limit = factor x the measured time of the FULL-graph link-prediction run on the same dataset (read from
+    <out_dir>/linkpred/<dataset>_full_<node_mode>.json, then results/linkpred/...), scaled by the number of seeds, never below `floor`
+    (small graphs: seconds, noise). No usable reference (missing, or the full run itself failed/OOM) -> `fallback`."""
+    import json, os
+    for d in dict.fromkeys([out_dir, "results"]):
+        f = os.path.join(d, "linkpred", f"{dataset}_full_{node_mode}.json")
+        try:
+            r = json.load(open(f))
+        except (OSError, ValueError):
+            continue
+        if r.get("status") == "ok" and r.get("seconds"):
+            ref_seeds = max(len(r.get("scores", {}).get("runs", [])) or 1, 1)
+            t = factor * float(r["seconds"]) * n_seeds / ref_seeds
+            return max(float(floor), t), f"{factor:g} x full-graph run ({r['seconds']:.0f} s for {ref_seeds} seeds, {f}), floor {floor:g} s"
+        return float(fallback), f"fallback: the full-graph reference {f} has status {r.get('status')}"
+    return float(fallback), "fallback: no full-graph reference result found"
 
 
 @register("linkpred")
@@ -167,16 +229,25 @@ class LinkPrediction:
             tei_d = tei.to(dev)
             sets = {k: sp[k].to(dev) for k in ("val_pos", "val_neg", "test_pos", "test_neg")}
             runs = []
+            npool = NegPool(n, pos_codes, pos_ei.size(1))
+            base["negative_sampling"] = {"mode": npool.mode, "non_edges": getattr(npool, "n_nonedges", None), "k_per_epoch": int(pos_ei.size(1))}
             for s in cfg.eval_seeds:
                 torch.manual_seed(s); np.random.seed(s)
                 gen = torch.Generator().manual_seed(int(s))
+                draw_neg = npool.sampler(gen, dev, s)
                 model = LPModel(tx.size(1), cfg.hidden, cfg.out, cfg.dropout, normalized).to(dev)
                 opt = torch.optim.Adam(model.parameters(), lr=cfg.lr)
                 best, best_state = -1.0, None
                 for ep in range(1, cfg.epochs + 1):
+                    if cfg.time_limit and time.time() - t0 > cfg.time_limit:
+                        return {**{k: v for k, v in base.items() if k != "_info"}, "status": "TIMEOUT", "seconds": time.time() - t0,
+                                "time_limit": cfg.time_limit, "time_limit_source": cfg.time_limit_source, "seeds_completed": len(runs),
+                                "stopped_in_seed": int(s), "stopped_at_epoch": ep - 1,
+                                "error": f"link prediction exceeded its time limit of {cfg.time_limit:.0f} s ({cfg.time_limit_source}) "
+                                         f"after {len(runs)} of {len(cfg.eval_seeds)} seeds (seed {s}, epoch {ep - 1}); not a memory error, no scores"}
                     model.train()
                     opt.zero_grad()
-                    neg = sample_negatives(pos_ei.size(1), n, pos_codes, gen).to(dev)
+                    neg = draw_neg()
                     z = model.encode(tx, tei_d, mp_w)
                     loss = F.binary_cross_entropy_with_logits(model.decode(z, pos_ei), tgt) + \
                         (F.binary_cross_entropy_with_logits(model.decode(z, neg), torch.zeros(neg.size(1), device=dev))

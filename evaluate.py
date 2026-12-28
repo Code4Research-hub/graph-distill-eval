@@ -47,6 +47,12 @@ def main(argv=None):
                    help='JSON for the task config, e.g. clustering: \'{"epochs_p1": 100, "overrides": {"hidden_dim": 128}}\'')
     p.add_argument("--eval-seeds", type=int, default=5, help="number of model-init seeds 0..n-1")
     p.add_argument("--allow-leaky", action="store_true")
+    p.add_argument("--time-limit", default="auto",
+                   help="linkpred on DISTILLED graphs only: 'auto' = the measured time of the full-graph linkpred run on the same dataset "
+                        "(<out>/linkpred/<ds>_full_*.json, else results/), 'off', or seconds. Over the limit -> status TIMEOUT")
+    p.add_argument("--time-limit-floor", type=float, default=60.0, help="auto: never less than this many seconds")
+    p.add_argument("--time-limit-fallback", type=float, default=1800.0,
+                   help="auto: seconds when no usable full-graph reference exists (missing, or it failed/OOM)")
     a = p.parse_args(argv)
     if not a.full and (a.method is None or a.ratio is None):
         p.error("need --method and --ratio, or --full")
@@ -73,6 +79,14 @@ def main(argv=None):
     elif a.task == "linkpred":
         cfg = LinkPredConfig(eval_seeds=tuple(range(a.eval_seeds)), val_frac=a.lp_val_frac, test_frac=a.lp_test_frac,
                              edge_seed=a.lp_edge_seed, **extra)
+        if not a.full and a.time_limit != "off" and cfg.time_limit is None:
+            if a.time_limit == "auto":
+                from downstream.linkpred.task import auto_time_limit
+                cfg.time_limit, cfg.time_limit_source = auto_time_limit(real.name, real.node_mode, a.eval_seeds, a.out,
+                                                                        a.time_limit_floor, a.time_limit_fallback)
+            else:
+                cfg.time_limit, cfg.time_limit_source = float(a.time_limit), "--time-limit"
+            print(f"[linkpred] time limit {cfg.time_limit:.0f} s ({cfg.time_limit_source})")
     else:
         cfg = ClusteringConfig(eval_seeds=tuple(range(a.eval_seeds)), allow_leaky=a.allow_leaky, **extra)
     try:

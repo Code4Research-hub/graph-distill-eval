@@ -62,3 +62,22 @@ edge_index, hard labels, no `y_soft`.
 Full graph GCN 0.870 / GAT 0.854 / GIN 0.854; CGC (same table, its own doc): GCN 0.851 / 0.792 / 0.834. One distillation seed, borrowed
 settings, edgeless graphs: the models effectively learn an MLP on class-centroid features and the REAL graph supplies the propagation at test time.
 Not a ranking of the two methods.
+
+## Empty clusters on the full graph (NO_CONFIG on Flickr, ogbn-arxiv 3 %, Reddit 0.5/1 %) — finding of 2026-12-27
+`gen_label`'s OT step takes a hard argmax of a 3-iteration Sinkhorn plan; if a class ends with an empty cluster the ORIGINAL calls `exit(0)`
+(silent end, no graph). The adapter reports it as `NO_CONFIG` with the class budget and epoch. Kaggle logs: Flickr 0.5 % (class 6: 188 of 191
+clusters), arxiv 3 % (828 of 837), Reddit 0.5 % (47 of 75; cluster sizes 1 … 1,830) and 1 % (128 of 131); arxiv 0.5 % and 1 % ran.
+**Control (EVIDENCE IS FLICKR ONLY, ONE SEED (0), CPU, 446 condensed nodes = the authors' size):**
+| input | result |
+|---|---|
+| unmodified original main.py, authors' setting (train sub-graph 44,625 nodes, all their labels) | runs |
+| our adapter, same input | runs (same 155 diagonal entries as the original) |
+| train sub-graph, 80 % of its labels | runs |
+| FULL graph, the authors' train labels only | empty cluster at the first OT step (epoch 30) |
+| FULL graph, our 80 % labels | empty cluster (class 6: 188 of 191) |
+So on Flickr the trigger is condensing from the FULL graph (not the number of labels, not the adapter); the authors condense the train sub-graph. Their
+propagated features on the full graph are smoother (class 6: mean pairwise cosine 0.94 vs 0.82, mean degree 10 vs 5), which is consistent with, but
+does not prove, why the plan is less balanced; a smaller OT epsilon (0.02) did not fix it. A bigger budget makes it likelier (arxiv). The paper
+says nothing about empty clusters or failed runs. Nothing is changed in the method or the protocol. Not tested: arxiv/Reddit controls at the
+authors' setting, other seeds. The Flickr run at the authors' setting is kept as a separately labelled reference in
+`reference/deepcgc_flickr_authors_setting/` (outside the main results; the condensed graph is edgeless).

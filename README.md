@@ -95,3 +95,8 @@ Options via `--task-kwargs`, e.g. `'{"batch_nodes": 20000, "parts_per_batch": 4,
 Hyper-parameters come from the authors' yaml (cora, citeseer, arxiv, flickr, reddit; nearest native size, `borrowed` unless within 10 %) or the argparse
 defaults (other datasets, flagged). The original's two `exit(0)` calls are reported as `NO_CONFIG`, never as success. Its structured graphs are
 (nearly) edgeless; check `graph.undirected_edges` in the json.
+
+## Link prediction on dense graphs, time limit
+Dense distilled graphs (GCGP) use a one-off list of non-edges for negatives (sparse graphs unchanged, bit-identical). `evaluate.py --task linkpred` on a distilled
+graph has a time limit equal to the full-graph run's time on that dataset (`--time-limit auto|off|seconds`, floor 60 s, fallback 1800 s); over it: status `TIMEOUT`.
+`kaggle/run_all.py` is the all-datasets runner cell. See `downstream/linkpred/DOCUMENTATION.md`.
