@@ -100,3 +100,7 @@ defaults (other datasets, flagged). The original's two `exit(0)` calls are repor
 Dense distilled graphs (GCGP) use a one-off list of non-edges for negatives (sparse graphs unchanged, bit-identical). `evaluate.py --task linkpred` on a distilled
 graph has a time limit equal to the full-graph run's time on that dataset (`--time-limit auto|off|seconds`, floor 60 s, fallback 1800 s); over it: status `TIMEOUT`.
 `kaggle/run_all.py` is the all-datasets runner cell. See `downstream/linkpred/DOCUMENTATION.md`.
+
+
+## Bonsai (ICLR 2025)
+`--method bonsai` selects real nodes (see methods/bonsai/DOCUMENTATION.md). Default `budget=nodes` searches Bonsai's byte fraction to land near n_syn; `--method-kwargs '{"budget":"bytes"}'` is the native meaning. NC uses `loss_mask` (labelled nodes only). Needs no extra packages (torch_sparse shimmed).

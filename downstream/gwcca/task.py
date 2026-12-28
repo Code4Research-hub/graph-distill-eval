@@ -125,8 +125,9 @@ class Gwcca:
         src = "distilled.feat_norm"
         if not info:
             info, src = fit_feature_norm(real.x, default_mode(real.name), real.distill_mask), "default_mode (graph carried no feat_norm)"
-        if distilled.x.size(1) != real.x.size(1):
-            raise EvalError(f"feature dimension {distilled.x.size(1)} != real {real.x.size(1)}: not in the real feature space")
+        want = int(info["cols"].numel()) if info.get("cols") is not None else real.x.size(1)   # Bonsai keeps a column subset
+        if distilled.x.size(1) != want:
+            raise EvalError(f"feature dimension {distilled.x.size(1)} != real {want}: not in the real feature space")
         key = (id(real), cfg.k, src, info.get("mode"), info.get("gcf_hops", 0),
                float(torch.as_tensor(info.get("mean", 0.0)).float().sum()) if info.get("mode") == "standard" else 0.0)
         if key not in self._ev_cache:

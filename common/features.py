@@ -33,12 +33,15 @@ def apply_feature_norm(x: torch.Tensor, info: dict, edge_index: torch.Tensor | N
     features): then `edge_index` (the real graph the evaluation is allowed to use, e.g. TRAIN edges only for link
     prediction) is required and x <- GCF^K(base transform of x)."""
     out = _apply_base(x, info)
+    cols = info.get("cols")                      # methods that select feature columns (Bonsai's decision-tree selection)
     hops = int(info.get("gcf_hops", 0) or 0)
     if hops:
         if edge_index is None:
             raise ValueError(f"feature transform needs the graph ({hops} GCF hops): pass edge_index")
         from common.edges import gcf
         out = gcf(out, edge_index, hops)
+    if cols is not None:
+        out = out[:, torch.as_tensor(cols, dtype=torch.long)]
     return out
 
 

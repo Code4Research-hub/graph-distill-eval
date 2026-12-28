@@ -3,10 +3,10 @@
 # (so the full-graph run goes first for each dataset). Over the limit -> status TIMEOUT (not OOM, no scores).
 import json, os, subprocess, sys, torch
 assert torch.cuda.is_available(), "No GPU: set Accelerator to GPU T4 x2"
-assert os.path.exists("methods/gcgp/adapter.py"), "Run this from inside the graph_distill_eval folder"
+assert os.path.exists("methods/gcgp/adapter.py")  # (checks the folder only), "Run this from inside the graph_distill_eval folder"
 print("GPU:", torch.cuda.get_device_name(0))
 
-METHOD    = "gcgp"
+METHOD    = sys.argv[1] if len(sys.argv) > 1 else os.environ.get("GDE_METHOD", "gcgp")   # python run_all.py bonsai  |  GDE_METHOD=bonsai
 DATASETS  = ["cora", "citeseer", "pubmed", "photo", "computers", "cs", "physics",
              "flickr", "ogbn-arxiv", "reddit", "ogbn-products"]   # the largest graphs run last
 RATIOS    = [0.005, 0.01, 0.03]
@@ -17,6 +17,13 @@ SEED      = 0
 LP_CLEAN  = False   # True = only link prediction, leak-free, saved to distilled_lp/ and results_lp/
 LP_LIMIT_FLOOR    = 60      # seconds: never limit a link-prediction run below this
 LP_LIMIT_FALLBACK = 1800    # seconds: used when the full-graph run of that dataset has no usable result (missing or OOM)
+
+# Separate, labelled variants: same method with other method kwargs, on a few datasets, in its OWN folders (never mixed with the default run).
+# Bonsai: the authors' code does not sample (the default run); its dense distance matrix is n_train^2, so on the three big graphs we add the
+# authors' own commented-out example (rknn_sample_frac=0.05) as a variant.
+# "bytes": Bonsai's ORIGINAL budget (ratio = its fraction of the full graph's bytes); the node count is whatever comes out, shown in the summary.
+VARIANTS = {"bonsai": [("sampled", ["ogbn-arxiv", "reddit", "ogbn-products"], {"rknn_sample_frac": 0.05}),
+                       ("bytes", None, {"budget": "bytes"})]}      # None = all DATASETS
 
 LP_FLAG = ["--lp-remove-edges"] if LP_CLEAN else []
 GRAPHS  = "distilled_lp" if LP_CLEAN else "distilled"
@@ -46,40 +53,48 @@ def run(script, args, result):
 summary, gat_jobs = [], []
 LPT = ["--time-limit", "auto", "--time-limit-floor", LP_LIMIT_FLOOR, "--time-limit-fallback", LP_LIMIT_FALLBACK]
 
-def evaluate(task, name, common, out=RESULTS, extra=()):
+
+def evaluate(task, name, common, out, gr, tag="", extra=()):
     result = f"{out}/{task}/{name}_heldout.json"
     if load(result).get("status") in (None, "OOM"):   # an old OOM is tried again, a finished run (or TIMEOUT) is skipped
-        run("evaluate.py", ["--task", task, *common, "--distilled-dir", GRAPHS, "--out", out, *extra,
+        run("evaluate.py", ["--task", task, *common, "--distilled-dir", gr, "--out", out, *extra,
                             *(LPT if task == "linkpred" else [])], result)
-    label = task + (" (GAT)" if out == "results_gat" else "")
-    summary.append((name, label, load(result).get("status", "FAILED")))
+    label = task + (" (GAT)" if out.startswith("results_gat") or out.endswith("_gat") else "")
+    summary.append((name + tag, label, load(result).get("status", "FAILED")))
 
-for ds in DATASETS:
-    if "linkpred" in TASKS:     # the full-graph run first: its time is the limit for this dataset's distilled link-prediction runs
-        full = f"{RESULTS}/linkpred/{ds}_full_heldout.json"
-        if load(full).get("status") in (None, "OOM"):
-            run("evaluate.py", ["--task", "linkpred", "--dataset", ds, "--full", "--out", RESULTS], full)
-        summary.append((f"{ds}_full", "linkpred", load(full).get("status", "FAILED")))
-    for r in RATIOS:
-        name   = f"{ds}_{METHOD}_r{r}_s{SEED}"
-        graph  = f"{GRAPHS}/{METHOD}/{ds}/{name}"
-        common = ["--dataset", ds, "--method", METHOD, "--ratio", r, "--seed", SEED]
-        if not os.path.exists(graph + ".pt") and "status" not in load(graph + ".json"):
-            run("distill.py", [*common, "--out", GRAPHS], graph + ".json")
-        info = load(graph + ".json")
-        if not os.path.exists(graph + ".pt"):
-            summary.append((name, "distill", info.get("status", "FAILED")))
-            continue
-        summary.append((name, "distill", f"ok, {info.get('num_edges', '?')} edges"))
-        for t in TASKS:
-            split = t == "nc" and ds in SPLIT_GAT
-            evaluate(t, name, common, extra=["--models", "GCN", "GIN"] if split else [])
-            if split:
-                gat_jobs.append((name, common))
+def one_pass(datasets, gr, res, res_gat, kw=(), tag=""):
+    gat_jobs = []
+    for ds in datasets:
+        if "linkpred" in TASKS and not tag:     # (variants reuse the default run's full-graph time) the full-graph run first: its time is the limit for this dataset's distilled link-prediction runs
+            full = f"{res}/linkpred/{ds}_full_heldout.json"
+            if load(full).get("status") in (None, "OOM"):
+                run("evaluate.py", ["--task", "linkpred", "--dataset", ds, "--full", "--out", res], full)
+            summary.append((f"{ds}_full{tag}", "linkpred", load(full).get("status", "FAILED")))
+        for r in RATIOS:
+            name   = f"{ds}_{METHOD}_r{r}_s{SEED}"
+            graph  = f"{gr}/{METHOD}/{ds}/{name}"
+            common = ["--dataset", ds, "--method", METHOD, "--ratio", r, "--seed", SEED]   # kw (method kwargs) go to distill.py only
+            if not os.path.exists(graph + ".pt") and "status" not in load(graph + ".json"):
+                run("distill.py", [*common, *kw, "--out", gr], graph + ".json")
+            info = load(graph + ".json")
+            if not os.path.exists(graph + ".pt"):
+                summary.append((name + tag, "distill", info.get("status", "FAILED")))
+                continue
+            summary.append((name + tag, "distill", f"ok, {info.get('num_nodes', info.get('n_syn_achieved', '?'))} nodes (asked {info.get('n_syn_requested', '?')}), {info.get('num_edges', '?')} edges"))
+            for t in TASKS:
+                split = t == "nc" and ds in SPLIT_GAT
+                evaluate(t, name, common, res, gr, tag, extra=["--models", "GCN", "GIN"] if split else [])
+                if split:
+                    gat_jobs.append((name, common))
 
-if RUN_GAT:
-    for name, common in gat_jobs:
-        evaluate("nc", name, common, out="results_gat", extra=["--models", "GAT"])
+    if RUN_GAT:
+        for name, common in gat_jobs:
+            evaluate("nc", name, common, res_gat, gr, tag, extra=["--models", "GAT"])
+
+one_pass(DATASETS, GRAPHS, RESULTS, "results_gat")
+for vname, vds, vkw in VARIANTS.get(METHOD, []):
+    one_pass(vds or DATASETS, f"{GRAPHS}_{METHOD}_{vname}", f"{RESULTS}_{METHOD}_{vname}", f"results_gat_{METHOD}_{vname}",
+             kw=["--method-kwargs", json.dumps(vkw)], tag=f" [{vname}]")
 
 print("\n=== Summary ===")
 for name, step, s in summary:

@@ -163,7 +163,9 @@ class NodeClassification:
             train_g = _graph(distilled.x, distilled.edge_index, ew, distilled.y, dev,
                              bool(getattr(distilled, "edge_weight_is_normalized", False)),
                              getattr(distilled, "y_soft", None))
-            loss_idx = torch.arange(distilled.x.size(0))
+            lm = getattr(distilled, "loss_mask", None)             # methods that SELECT real nodes (Bonsai): loss on the labelled nodes only
+            loss_idx = torch.arange(distilled.x.size(0)) if lm is None else lm.nonzero(as_tuple=True)[0]
+            base["loss_nodes"] = int(loss_idx.numel())
             res = {}
             for m in cfg.models:
                 hid = cfg.hidden or default_hidden(real.name)
