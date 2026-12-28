@@ -22,7 +22,7 @@ LP_LIMIT_FALLBACK = 1800    # seconds: used when the full-graph run of that data
 # Bonsai: the authors' code does not sample (the default run); its dense distance matrix is n_train^2, so on the three big graphs we add the
 # authors' own commented-out example (rknn_sample_frac=0.05) as a variant.
 # "bytes": Bonsai's ORIGINAL budget (ratio = its fraction of the full graph's bytes); the node count is whatever comes out, shown in the summary.
-VARIANTS = {"bonsai": [("sampled", ["ogbn-arxiv", "reddit", "ogbn-products"], {"rknn_sample_frac": 0.05}),
+VARIANTS = {"bonsai": [("sampled", ["flickr", "ogbn-arxiv", "reddit", "ogbn-products"], {"rknn_sample_frac": 0.05}),
                        ("bytes", None, {"budget": "bytes"})]}      # None = all DATASETS
 
 LP_FLAG = ["--lp-remove-edges"] if LP_CLEAN else []
@@ -38,6 +38,10 @@ def load(path):
             return json.load(f)
     except (OSError, ValueError):
         return {}
+
+def stale_oom(info):
+    """A distill result written by the OLD Bonsai guard (it refused when n_train^2 > 8e8 without trying): run it again with the new guard."""
+    return info.get("status") == "OOM" and "dense WL distance matrix would hold" in str(info.get("oom_message", ""))
 
 def run(script, args, result):
     print(">>", script, *args, flush=True)
@@ -74,7 +78,7 @@ def one_pass(datasets, gr, res, res_gat, kw=(), tag=""):
             name   = f"{ds}_{METHOD}_r{r}_s{SEED}"
             graph  = f"{gr}/{METHOD}/{ds}/{name}"
             common = ["--dataset", ds, "--method", METHOD, "--ratio", r, "--seed", SEED]   # kw (method kwargs) go to distill.py only
-            if not os.path.exists(graph + ".pt") and "status" not in load(graph + ".json"):
+            if not os.path.exists(graph + ".pt") and ("status" not in load(graph + ".json") or stale_oom(load(graph + ".json"))):
                 run("distill.py", [*common, *kw, "--out", gr], graph + ".json")
             info = load(graph + ".json")
             if not os.path.exists(graph + ".pt"):

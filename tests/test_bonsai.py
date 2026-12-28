@@ -60,6 +60,25 @@ def test_shim_matches_dense():
     assert torch.allclose(A @ X, dense @ X, atol=1e-5) and torch.allclose(m.matmul(A, X), dense @ X, atol=1e-5)
 
 
+def test_memory_guard_predicts_and_records():
+    from methods.bonsai import adapter as A
+    real = load_dataset("cora", verbose=False)
+    g, info = _run(real, 0.01)
+    mg = info["memory_guard"]
+    assert mg["outcome"] == "fits" and mg["matrix_shape"][0] == mg["matrix_shape"][1] == info["n_train"] and mg["ram_bytes"] > mg["matrix_bytes_estimate"]
+    old = A.total_ram_bytes
+    A.total_ram_bytes = lambda: 1000                       # pretend the machine has 1 kB
+    try:
+        g, info = _run(real, 0.01)
+        assert g is None and info["status"] == "OOM" and info["oom_type"] == "PredictedMemoryError" and "PREDICTED" in info["oom_message"]
+        g, info = _run(real, 0.01, rknn_sample_frac=0.0001)   # 1 x n matrix of ~8.7 kB: still more than 1 kB
+        assert info["oom_type"] == "PredictedMemoryError"
+    finally:
+        A.total_ram_bytes = old
+    g, info = _run(real, 0.01, rknn_sample_frac=0.3)
+    assert info["status"] == "ok" and info["memory_guard"]["matrix_shape"][0] == int(0.3 * info["n_train"])
+
+
 if __name__ == "__main__":
     import traceback
     bad = 0

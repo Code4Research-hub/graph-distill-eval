@@ -46,7 +46,30 @@ HERE = Path(__file__).parent
 ORIG = HERE / "original"
 STUBS = ["tensorboardX", "tqdm"]                              # tensorboardX: GCN-training logs only; tqdm is only a progress bar
 NAMES = ["main"]
-_BIG_WL = 4.0e8                                               # entries of the dense WL distance matrix before we warn in the result
+PEAK_FACTOR = 2.2    # measured by the coordinator on 12,000 float32 rows (4 cores, n_jobs=20): peak memory ~2.2x the distance matrix; informational
+
+
+class PredictedMemoryError(MemoryError):
+    """Raised by OUR guard before the original runs (oom_type PredictedMemoryError); a real allocation failure stays a plain MemoryError."""
+
+
+def total_ram_bytes():
+    """RAM this process can use at most: the smaller of the machine's MemTotal and a container (cgroup v2/v1) limit."""
+    cands = []
+    try:
+        for line in open("/proc/meminfo"):
+            if line.startswith("MemTotal:"):
+                cands.append(int(line.split()[1]) * 1024)
+    except OSError:
+        pass
+    for f in ("/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes"):
+        try:
+            v = open(f).read().strip()
+            if v.isdigit() and int(v) < 1 << 60:
+                cands.append(int(v))
+        except OSError:
+            pass
+    return min(cands) if cands else None
 
 
 def _torch_sparse():
@@ -100,14 +123,25 @@ class Distiller(BaseDistiller):
         np.random.seed(seed); torch.manual_seed(seed)
         with isolated_import(ORIG, NAMES, stubs=STUBS) as mods:
             m = mods["main"] if isinstance(mods, dict) else getattr(mods, "main")
-            x_raw = data.x.float().clone()
-            dd = Data(x=x_raw.clone(), y=y, edge_index=data.edge_index.clone())     # the authors' `data`
+            dd = Data(x=data.x.float(), y=y, edge_index=data.edge_index)     # the authors' `data` (no copies: nothing below changes x in place)
             row, col = dd.edge_index.numpy()
             adj = coo_array((np.ones(len(row)), (row, col)), shape=(n, n)).tocsr()
             m.ADJ = adj
             size_full = m.size(n, dd.edge_index.shape[1], nfeat_orig, DTYPE.get(ds, "float"))
             train = np.array(sorted(train_mask.nonzero().flatten().tolist()))
             train_set = set(train.tolist())
+            ntrain = len(train)
+            rows = ntrain if frac_sample is None else min(max(int(float(frac_sample) * ntrain), 1), ntrain)
+            est = rows * ntrain * dd.x.element_size()          # bytes of the distance matrix ALONE (what the original allocates)
+            ram = total_ram_bytes()
+            guard = {"matrix_shape": [rows, len(train)], "matrix_bytes_estimate": int(est), "ram_bytes": ram, "peak_factor_observed": PEAK_FACTOR,
+                     "peak_bytes_estimate": int(est * PEAK_FACTOR), "outcome": "fits"}
+            gb = lambda b: f"{b / 2**30:.1f} GiB" if b >= 2**30 else f"{b / 2**20:.2f} MiB"
+            if ram is not None and est > ram:
+                guard["outcome"] = "predicted_oom"
+                raise PredictedMemoryError(f"PREDICTED by our guard, nothing was run: the distance matrix {rows}x{ntrain} float32 alone needs "
+                                           f"{gb(est)} > the {gb(ram)} of RAM available here; the original would fail at pairwise_distances "
+                                           f"(sampled variant: method_kwargs rknn_sample_frac)")
             m.GLOBAL_FEATS = dd.x
             m.GLOBAL_NEIGHBORS_DICT = m.build_neighborhood_dict_sparse()
             wl = m.compute_wl_representations(dd.x, adj)[train]
@@ -126,10 +160,11 @@ class Distiller(BaseDistiller):
                 m.FEAT_MULTIPLIER = 2
                 m.FEAT_LEN = defaultdict(lambda: nfeats)
             ntrain = len(train)
-            if frac_sample is None and ntrain * ntrain > _BIG_WL * 2:
-                raise MemoryError(f"the authors' dense WL distance matrix would hold {ntrain}^2 = {ntrain * ntrain:.2e} entries (x 4-8 bytes); "
-                                  f"pass method_kwargs rknn_sample_frac (their documented option) to sample")
-            wl_dist, sampled = m.repr_to_dist(wl, frac_to_sample=1 if frac_sample is None else float(frac_sample))
+            try:
+                wl_dist, sampled = m.repr_to_dist(wl, frac_to_sample=1 if frac_sample is None else float(frac_sample))
+            except MemoryError as e:
+                raise MemoryError(f"HIT: pairwise_distances failed for the {rows}x{ntrain} matrix (estimate {gb(est)}, peak ~{PEAK_FACTOR}x, "
+                                  f"RAM {gb(ram) if ram else '?'}): {e}") from e
             sorted_nodes = m.dist2rknn_sorting(wl_dist, sampled, k)
             del wl_dist
             t_rank = time.time() - t0
@@ -241,7 +276,7 @@ class Distiller(BaseDistiller):
                 "features_used": nfeats, "features_total": nfeat_orig, "feature_branch": FEATURE_BRANCH.get(ds, "binary"),
                 "class_counts_selected": cls_counts.tolist(), "class_counts_distill": counts.tolist(), "n_train": ntrain,
                 "k": k, "rknn_sample_frac": frac_sample, "shim_torch_sparse": shim, "self_loops_dropped": self_loops,
-                "seconds_rank": t_rank, "seconds_distill": seconds, "author_dataset": ds in AUTHOR_DATASETS}
+                "memory_guard": guard, "seconds_rank": t_rank, "seconds_distill": seconds, "author_dataset": ds in AUTHOR_DATASETS}
 
     def to_pyg(self, raw, data):
         out = Data(x=raw["x_syn"], y=raw["y_syn"], edge_index=raw["edge_index"], num_nodes=raw["x_syn"].size(0))
@@ -261,7 +296,7 @@ class Distiller(BaseDistiller):
                            "classes_missing": [c for c, v in enumerate(raw["class_counts_selected"]) if v == 0],
                            "k": raw["k"], "rknn_sample_frac": raw["rknn_sample_frac"], "shim_torch_sparse": raw["shim_torch_sparse"],
                            "variant": "Bonsai as released: one PPR pass (10x budget -> 1x node count), class-proportion match (paper: iterative knee pruning)",
-                           "hparams_tuned": None, "seconds_rank": raw["seconds_rank"], "seconds_distill": raw["seconds_distill"],
+                           "hparams_tuned": None, "memory_guard": raw["memory_guard"], "n_train": raw["n_train"], "seconds_rank": raw["seconds_rank"], "seconds_distill": raw["seconds_distill"],
                            "author_dataset": raw["author_dataset"]}
         out.native_ratio = ch["frac"]
         return out

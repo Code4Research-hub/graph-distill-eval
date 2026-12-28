@@ -32,7 +32,7 @@ knee-point pruning with refill; the code does one pass. We run the code. Final c
   the spelling "PubMed", so lowercase pubmed takes the binary branch with float row-sums as costs; we keep that and record it.
 * torch_sparse is shimmed (20 lines) only if missing; tensorboardX/tqdm stubbed. No hyper-parameter tuning (k=5, m=0.9 as released).
 * Sampling: the authors give NO per-dataset `frac_to_sample` (README: "doesn't perform sampling by default"; one commented-out example `0.05` in main.py; the paper only describes the sampling lemma and a sensitivity plot). So the authors' setting is no sampling, which is our default; a sampled run is a separate labelled variant (`rknn_sample_frac`).
-* `repr_to_dist` is O(n_train^2): on big datasets the adapter raises MemoryError (reported as OOM) unless `rknn_sample_frac` (authors' documented option) is given.
+* `repr_to_dist` is O(n_train^2): the adapter refuses (status OOM, oom_type `PredictedMemoryError`, message starts "PREDICTED by our guard") only when that matrix ALONE exceeds the RAM available (min of MemTotal and the cgroup limit); otherwise the original really runs, and a failed allocation is a plain `MemoryError` (message "HIT: ..."); a kill (-9) is recorded by the runner. Every graph's JSON stores `memory_guard` (shape, bytes estimate, RAM, outcome). Other memory in the ORIGINAL (not changed): `compute_wl_representations` converts the whole N x N adjacency to LIL (Python lists; tens of GB for Reddit/products), `build_neighborhood_dict_sparse` is a dict of Python lists over all edges, the decision tree copies the N_train x F WL matrix, `pairwise_distances` peaks ~2.2x the matrix. These are not predicted, only observed.
 * Small budgets: node counts are noisy (n_syn 13 gives 7-13 across the search); the PPR step can leave a class absent -> `classes_missing`.
 ## Upstream quirks (reported, not fixed)
 Paper vs code PPR step; None dtype crash outside 5 datasets; "PubMed" spelling; StandardScaler fit on all columns but applied after column selection (our
@@ -42,5 +42,5 @@ NC GCN/GAT/GIN: 0.5 % (13 nodes) .433/.452/.477; 1 % (26) .522/.536/.516; 3 % (7
 NOT tested: GPU, the large datasets, flickr/reddit/arxiv ratios, pubmed upward.
 
 ## Runner
-`python kaggle/run_all.py bonsai` (or `GDE_METHOD=bonsai`). Default pass: all datasets, unsampled (OOM reported). Then a separate labelled pass `[sampled]` (rknn_sample_frac=0.05) for ogbn-arxiv, reddit, ogbn-products in `distilled_bonsai_sampled/`, `results_bonsai_sampled/`, `results_gat_bonsai_sampled/`; it never touches the default folders.
+`python kaggle/run_all.py bonsai` (or `GDE_METHOD=bonsai`). Default pass: all datasets, unsampled (OOM reported). Then a separate labelled pass `[sampled]` (rknn_sample_frac=0.05) for flickr, ogbn-arxiv, reddit, ogbn-products in `distilled_bonsai_sampled/`, `results_bonsai_sampled/`, `results_gat_bonsai_sampled/`; it never touches the default folders.
 A third labelled pass `[bytes]` runs Bonsai's ORIGINAL byte budget on all 11 datasets (`distilled_bonsai_bytes/`, `results_bonsai_bytes/`), unsampled; the summary shows the node count obtained.
