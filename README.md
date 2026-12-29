@@ -104,3 +104,7 @@ graph has a time limit equal to the full-graph run's time on that dataset (`--ti
 
 ## Bonsai (ICLR 2025)
 `--method bonsai` selects real nodes (see methods/bonsai/DOCUMENTATION.md). Default `budget=nodes` searches Bonsai's byte fraction to land near n_syn; `--method-kwargs '{"budget":"bytes"}'` is the native meaning. NC uses `loss_mask` (labelled nodes only). Needs no extra packages (torch_sparse shimmed).
+
+
+## DisCo (WWW 2025)
+`--method disco` (needs faiss-cpu). GNN-free node + edge condensation; see methods/disco/DOCUMENTATION.md. Edge threshold default 0.99 (departs from the transductive script's 1.00, which gives nearly edgeless graphs); `--method-kwargs '{"threshold":1.0}'` restores it; cache in `disco_cache/`.
