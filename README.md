@@ -111,3 +111,6 @@ graph has a time limit equal to the full-graph run's time on that dataset (`--ti
 
 ## ClustGDD (KDD 2025)
 `--method clustgdd`. Clusters MLP logits of all nodes into n_syn clusters, compresses the graph by the cluster matrix, refines features; transductive agent for all datasets; part of the labelled nodes serve as validation labels (`val_frac`, 0.2). See methods/clustgdd/DOCUMENTATION.md. Expected OOM: dense N x n_syn matrix (products, big Reddit ratios).
+
+## Random and Herding (GCond coreset baselines)
+`--method random`, `--method herding` (code: GCond `coreset/`, unmodified; see methods/herding/DOCUMENTATION.md). Real nodes + induced real subgraph; Herding embeddings = GCN trained on the full graph (`embedding="propagated"` for the cheap untrained variant).
