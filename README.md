@@ -108,3 +108,6 @@ graph has a time limit equal to the full-graph run's time on that dataset (`--ti
 
 ## DisCo (WWW 2025)
 `--method disco` (needs faiss-cpu). GNN-free node + edge condensation; see methods/disco/DOCUMENTATION.md. Edge threshold default 0.99 (departs from the transductive script's 1.00, which gives nearly edgeless graphs); `--method-kwargs '{"threshold":1.0}'` restores it; cache in `disco_cache/`.
+
+## ClustGDD (KDD 2025)
+`--method clustgdd`. Clusters MLP logits of all nodes into n_syn clusters, compresses the graph by the cluster matrix, refines features; transductive agent for all datasets; part of the labelled nodes serve as validation labels (`val_frac`, 0.2). See methods/clustgdd/DOCUMENTATION.md. Expected OOM: dense N x n_syn matrix (products, big Reddit ratios).
