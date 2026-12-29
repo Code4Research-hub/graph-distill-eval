@@ -57,3 +57,21 @@ def cpu_cuda_shim(enabled: bool):
         yield
     finally:
         torch.Tensor.cuda, nn.Module.cuda, torch.cuda.set_device = saved
+
+
+@contextlib.contextmanager
+def int64_stays_on_cpu():
+    """edge_construction of the original keeps its dense n x n matrix `adj_syn` on the HOST (it would not fit a T4 at larger sizes), then does
+    `torch.nonzero(adj_syn).T.cuda()` and indexes `adj_syn[idx[0], idx[1]]` with those indices. Older PyTorch let a CPU tensor be indexed by GPU indices;
+    current PyTorch raises "indices should be either on cpu or on the same device as the indexed tensor (cpu)". For the duration of that call only,
+    `.cuda()` leaves int64 tensors (the only ones it moves there: the nonzero indices) where they are; floats still go to the GPU. Same values."""
+    orig = torch.Tensor.cuda
+
+    def cuda(self, *a, **k):
+        return self if self.dtype == torch.int64 else orig(self, *a, **k)
+
+    torch.Tensor.cuda = cuda
+    try:
+        yield
+    finally:
+        torch.Tensor.cuda = orig

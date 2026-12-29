@@ -49,7 +49,7 @@ from common.features import apply_feature_norm, fit_feature_norm
 from common.ram import PredictedMemoryError, gib, total_ram_bytes
 from ..base import BaseDistiller, MethodConfigError
 from .._isolate import isolated_import
-from .glue import MaxAggregator, SparseAdj, cpu_cuda_shim
+from .glue import MaxAggregator, SparseAdj, cpu_cuda_shim, int64_stays_on_cpu
 from .ratios import (AUTHOR_DATASETS, AUTHOR_LOOP, AUTHOR_THRESHOLD, BORROWED_LOOP, DEFAULT_THRESHOLD, SCRIPT_DEFAULT_THRESHOLD, RATIO_DEFINITION, RATIOS,
                      edge_predictor_epochs, feature_mode)
 
@@ -201,8 +201,16 @@ class Distiller(BaseDistiller):
         for sub in ("temp", "saved_ours_large", "saved_model_large/teacher", "saved_model_large/student"):
             (root / sub).mkdir(parents=True, exist_ok=True)
         (root / "key.json").write_text(json.dumps(cache_key, indent=1, default=str))
-        had = {"edge_predictor": (root / "saved_ours_large" / f"pge_aggr_max_{ds}_{seed}.pt").exists(),
-               "teacher": (root / "saved_model_large" / "teacher" / f"MLP_4_{ds}_{seed}.pt").exists()}
+        pge_file = root / "saved_ours_large" / f"pge_aggr_max_{ds}_{seed}.pt"
+        teacher_file = root / "saved_model_large" / "teacher" / f"MLP_4_{ds}_{seed}.pt"
+        done_marker = root / "saved_ours_large" / "pge_complete.json"
+        # The original saves the predictor DURING training (every 100 epochs when accuracy improves), so a killed run leaves a half-trained file. It counts as
+        # finished only if our marker exists, or a LATER stage (the teacher, trained after the predictor) already exists (caches of earlier versions).
+        restarted = False
+        if pge_file.exists() and not (done_marker.exists() or teacher_file.exists()):
+            pge_file.unlink()
+            restarted = True
+        had = {"edge_predictor": pge_file.exists(), "teacher": teacher_file.exists(), "edge_predictor_restarted_incomplete": restarted}
 
         argv = ["--dataset", ds, "--seed", seed, "--reduction_rate", repr(rate), "--threshold", repr(float(threshold)),
                 "--gpu_id", int(dev.split(":")[1]) if (use_cuda and ":" in dev) else 0]
@@ -242,10 +250,10 @@ class Distiller(BaseDistiller):
                 buf = io.StringIO()
                 with contextlib.redirect_stdout(buf):
                     ts = time.time()
-                    pge_file = root / "saved_ours_large" / f"pge_aggr_max_{ds}_{seed}.pt"
                     if not pge_file.exists():
                         stage(1)
                         ns["link_prediction"](pge_edge, 10000)
+                        done_marker.write_text(json.dumps({"epochs": edge_predictor_epochs(ds)}))
                     pge_edge.load_state_dict(torch.load(pge_file))
                     timing["edge_predictor_s"] = time.time() - ts
 
@@ -291,7 +299,8 @@ class Distiller(BaseDistiller):
                     ns["feat_syn"] = feat_syn
                     timing["node_condensation_s"] = time.time() - ts
                     ts = time.time()
-                    edge_index_syn, edge_weight_syn = ns["edge_construction"]()
+                    with (int64_stays_on_cpu() if use_cuda else contextlib.nullcontext()):
+                        edge_index_syn, edge_weight_syn = ns["edge_construction"]()
                     timing["edge_construction_s"] = time.time() - ts
                 log = buf.getvalue()
         raw = {"x_syn": feat_syn.detach().cpu(), "y_syn": labels_syn.cpu(), "edge_index": edge_index_syn.cpu(), "edge_weight": edge_weight_syn.cpu(),

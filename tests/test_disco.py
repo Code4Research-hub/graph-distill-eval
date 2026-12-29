@@ -1,6 +1,7 @@
 """python tests/test_disco.py  (CPU; Cora with its first 40 feature columns so the 500 hard-coded edge-predictor epochs take seconds)"""
 import copy, os, sys, tempfile
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import numpy as np, torch
 from dataset_loader import load_dataset
 from methods import get_method
@@ -47,7 +48,7 @@ def test_cache_does_not_change_the_result_and_keys_differ():
     a, ia = _run(real, 0.02, cache_dir=tempfile.mkdtemp(prefix="disco_fresh_"))          # nothing cached
     b, ib = _run(real, 0.02)                                                              # predictor/teacher/features may be cached already
     b2, ib2 = _run(real, 0.02)
-    assert ib2["cache_hit"] == {"edge_predictor": True, "teacher": True, "features": True}
+    assert all(ib2["cache_hit"][k] for k in ("edge_predictor", "teacher", "features")) and not ib2["cache_hit"]["edge_predictor_restarted_incomplete"]
     assert torch.equal(b.x, b2.x) and torch.equal(a.x, b.x) and torch.equal(a.edge_index, b.edge_index)   # RNG re-seeded per stage
     c, ic = _run(real, 0.03)                                                              # another ratio: reuses predictor + teacher
     assert ic["cache_hit"]["edge_predictor"] and ic["cache_hit"]["teacher"] and not ic["cache_hit"]["features"] and ic["cache_root"] == ib["cache_root"]
@@ -115,6 +116,50 @@ def test_default_threshold_is_099_and_recorded():
     assert "DEPARTS" in info["threshold_source"]
     _, i1 = _run(real, 0.02, threshold=1.0)
     assert i1["threshold"] == 1.0 and i1["threshold_departs_from_transductive_script"] is False
+
+
+def _gpu_run(real, **kw):
+    from fakegpu import fake_gpu
+    with fake_gpu():
+        return get_method("disco")(device="cuda", **{"cache_dir": _CACHE, "hparams": HP, "threshold": 0.95, **kw}).run(real, 0.02, 0)
+
+
+def test_gpu_path_device_placement_with_fake_gpu():
+    """No GPU here: tests/fakegpu.py enforces CUDA's device rules on CPU (mixed devices, CPU tensor indexed by GPU indices, .numpy() on GPU tensors).
+    It reproduces the Kaggle failure of the first DisCo run and passes with the fix; results equal the plain CPU run."""
+    import contextlib
+    from methods.disco import adapter as A
+    real = _real()
+    cpu, _ = _run(real, 0.02)
+    g, info = _gpu_run(real)
+    assert info["status"] == "ok" and torch.equal(g.y, cpu.y) and torch.allclose(g.x, cpu.x, atol=1e-5)
+    assert g.edge_index.device.type == "cpu" and not getattr(g.x, "_fakegpu", False)
+    old = A.int64_stays_on_cpu
+    A.int64_stays_on_cpu = lambda: contextlib.nullcontext()          # negative control: without the fix the fake GPU raises the Kaggle error
+    try:
+        try:
+            _gpu_run(real, threshold=0.9)
+            raise AssertionError("fake GPU did not catch the CPU-tensor/GPU-index mix")
+        except RuntimeError as e:
+            assert "indices should be either on cpu" in str(e)
+    finally:
+        A.int64_stays_on_cpu = old
+
+
+def test_incomplete_predictor_is_retrained_but_old_complete_cache_is_reused():
+    import glob, json
+    real = _real()
+    d = tempfile.mkdtemp(prefix="disco_marker_")
+    _, i0 = _run(real, 0.02, cache_dir=d)
+    root = i0["cache_root"]
+    marker, teacher = f"{root}/saved_ours_large/pge_complete.json", glob.glob(f"{root}/saved_model_large/teacher/MLP_4_*.pt")[0]
+    assert os.path.exists(marker)
+    os.remove(marker)                                                  # cache written by the first version of the adapter (no marker) but later stages exist
+    _, i1 = _run(real, 0.02, cache_dir=d)
+    assert i1["cache_hit"]["edge_predictor"] and not i1["cache_hit"]["edge_predictor_restarted_incomplete"]
+    os.remove(teacher)                                                 # killed during predictor training: predictor file there, no marker, no teacher
+    _, i2 = _run(real, 0.02, cache_dir=d)
+    assert i2["cache_hit"]["edge_predictor_restarted_incomplete"] and not i2["cache_hit"]["edge_predictor"] and os.path.exists(marker)
 
 
 if __name__ == "__main__":

@@ -38,6 +38,11 @@ applied to all pairs of synthetic nodes (neighbour features = those of the neare
 * **Memory**: `edge_construction` allocates a dense n_syn x n_syn float32 matrix on the host (peak ~3x per the code: `adj+adj.T`, `/2`). Guard: the run is refused ONLY when that matrix alone exceeds the RAM
   available (min of MemTotal and the cgroup limit): status OOM, `oom_type: PredictedMemoryError`, message "PREDICTED by our guard". Estimate/RAM stored in `memory_guard`. ogbn-products 3 % (~73k nodes, ~21 GB)
   is the case to watch; a real kill (-9) is recorded by the runner.
+* **GPU placement (found on the first Kaggle run)**: the original's `edge_construction` keeps its dense matrix on the host and indexes it with `.cuda()` indices; current PyTorch refuses
+  ("indices should be either on cpu ..."). During that call only, `glue.int64_stays_on_cpu` leaves int64 tensors on the CPU. `tests/fakegpu.py` emulates CUDA's device rules on a CPU box
+  (reproduces the error, passes with the fix, equals the CPU result); it cannot find memory or kernel problems.
+* **Predictor cache safety**: the original saves the predictor during training, so a killed run leaves a half-trained file. A file counts as finished only if `pge_complete.json` exists or the
+  teacher (a later stage) exists; otherwise it is deleted and retrained (`cache_hit.edge_predictor_restarted_incomplete`). Caches written before the marker existed are reused when the teacher is there.
 ## Reported, not fixed
 Default threshold 1.00 (above); hard-coded epochs; the paper's Table 7 / README mention `reduction_rate` as a fraction of labelled nodes while the paper text for products says 0.25/0.5/1 % of the label
 rate but the script uses 0.005/0.01/0.1; CUDA_LAUNCH_BLOCKING=1 is set by the scripts (we undo it after loading, results unaffected).
