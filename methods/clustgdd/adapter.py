@@ -95,6 +95,21 @@ class Distiller(BaseDistiller):
             src["tuned"] = False
         return hp, src
 
+    def _guard_allocs(self, n, n_syn, E, nclass, sp_type):
+        allocs = {"cluster_matrix_float64 (np.eye(n_syn)[cluster_labels], N x n_syn)": 8 * n * n_syn}
+        if sp_type == "attaw":
+            allocs["attaw edge-embedding gather (ebd[src].cpu(), E x C float32)"] = 4 * E * nclass
+        return allocs
+
+    def _condense(self, agent, args, gdata):
+        """The authors' pipeline in the order of ClustGDD.train() (without its evaluation). Returns feat_syn, labels_syn, cluster_labels, adj_syn, time after clustering."""
+        feat_syn, labels_syn, cluster_labels, adj_norm, features, adj, labels, target_feat, idx_tr, idx_va, ebd = agent.pretrained_clustering(gdata)
+        t_pc = time.time()
+        sparsed = agent.graph_sparse(adj_norm, ratio=args.sp_ratio, ebd=ebd, sp_type=args.sp_type)
+        compressed, adj_syn = agent.graph_compress(cluster_labels, adj_norm, sparsed)
+        feat_syn = agent.graph_refusion(target_feat, idx_tr, idx_va, labels, feat_syn, compressed, labels_syn)
+        return feat_syn, labels_syn, cluster_labels, adj_syn, t_pc
+
     def distill_raw(self, data, ratio, seed):
         mk = self.method_kwargs
         ds = data.name
@@ -123,9 +138,7 @@ class Distiller(BaseDistiller):
         ram = total_ram_bytes()
         E = int(data.edge_index.size(1))
         sp_type = mk.get("sp_type", "attaw")
-        allocs = {"cluster_matrix_float64 (np.eye(n_syn)[cluster_labels], N x n_syn)": 8 * n * n_syn}
-        if sp_type == "attaw":
-            allocs["attaw edge-embedding gather (ebd[src].cpu(), E x C float32)"] = 4 * E * nclass
+        allocs = self._guard_allocs(n, n_syn, E, nclass, sp_type)
         guard = {"allocations_bytes": {k: int(v) for k, v in allocs.items()}, "ram_bytes": ram, "outcome": "fits"}
         for what, b in allocs.items():
             if ram is not None and b > ram:
@@ -163,13 +176,10 @@ class Distiller(BaseDistiller):
             assert agent.nnodes_syn == n_syn, (agent.nnodes_syn, n_syn)
             import contextlib, io
             with contextlib.redirect_stdout(io.StringIO()) as buf:
-                feat_syn, labels_syn, cluster_labels, adj_norm, features, adj, labels, target_feat, idx_tr, idx_va, ebd = agent.pretrained_clustering(gdata)
-                t_pc = time.time()
-                sparsed = agent.graph_sparse(adj_norm, ratio=args.sp_ratio, ebd=ebd, sp_type=args.sp_type)
-                compressed, adj_syn = agent.graph_compress(cluster_labels, adj_norm, sparsed)
-                feat_syn = agent.graph_refusion(target_feat, idx_tr, idx_va, labels, feat_syn, compressed, labels_syn)
+                feat_syn, labels_syn, cluster_labels, adj_syn, t_pc = self._condense(agent, args, gdata)
                 t_end = time.time()
-            adj_syn = adj_syn.detach().to_dense().cpu()
+            adj_syn = adj_syn.detach().cpu()
+            adj_syn = adj_syn.to_dense() if adj_syn.is_sparse else adj_syn
             sizes = np.bincount(cluster_labels.cpu().numpy(), minlength=n_syn)
             raw = {"x_syn": feat_syn.detach().cpu().float(), "y_syn": labels_syn.cpu().long(), "adj_syn": adj_syn, "feat_norm": finfo, "n_syn": n_syn,
                    "rate": rate, "hparams_used": {k: getattr(args, k) for k in SCRIPT_KEYS}, "hp_source": hp_src, "sp_type": sp_type,

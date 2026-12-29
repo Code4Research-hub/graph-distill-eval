@@ -114,3 +114,6 @@ graph has a time limit equal to the full-graph run's time on that dataset (`--ti
 
 ## Random and Herding (GCond coreset baselines)
 `--method random`, `--method herding` (code: GCond `coreset/`, unmodified; see methods/herding/DOCUMENTATION.md). Real nodes + induced real subgraph; Herding embeddings = GCN trained on the full graph (`embedding="propagated"` for the cheap untrained variant).
+
+## ClustGDD memory-efficient row (`--method clustgdd_mem`)
+Same algorithm and outputs as `clustgdd`, evaluated in a memory-lean order for ogbn-arxiv 3% and Reddit; extra row only. `python kaggle/run_all.py clustgdd_mem`. See methods/clustgdd_mem/DOCUMENTATION.md.

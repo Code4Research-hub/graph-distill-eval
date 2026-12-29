@@ -25,6 +25,12 @@ LP_LIMIT_FALLBACK = 1800    # seconds: used when the full-graph run of that data
 VARIANTS = {"bonsai": [("sampled", ["flickr", "ogbn-arxiv", "reddit", "ogbn-products"], {"rknn_sample_frac": 0.05}),
                        ("bytes", None, {"budget": "bytes"})]}      # None = all DATASETS
 
+# Methods that are only an EXTRA row for the cases where the authors' code runs out of memory: only these (dataset -> ratios) are run.
+# clustgdd_mem = ClustGDD with a memory-efficient evaluation order (same maths), for the ogbn-arxiv 3% and Reddit failures of `clustgdd`.
+ONLY = {"clustgdd_mem": {"ogbn-arxiv": [0.03], "reddit": [0.005, 0.01, 0.03]}}
+if METHOD in ONLY:
+    DATASETS = [d for d in DATASETS if d in ONLY[METHOD]]
+
 LP_FLAG = ["--lp-remove-edges"] if LP_CLEAN else []
 GRAPHS  = "distilled_lp" if LP_CLEAN else "distilled"
 RESULTS = "results_lp" if LP_CLEAN else "results"
@@ -74,7 +80,7 @@ def one_pass(datasets, gr, res, res_gat, kw=(), tag=""):
             if load(full).get("status") in (None, "OOM"):
                 run("evaluate.py", ["--task", "linkpred", "--dataset", ds, "--full", "--out", res], full)
             summary.append((f"{ds}_full{tag}", "linkpred", load(full).get("status", "FAILED")))
-        for r in RATIOS:
+        for r in (ONLY.get(METHOD, {}).get(ds) or RATIOS):
             name   = f"{ds}_{METHOD}_r{r}_s{SEED}"
             graph  = f"{gr}/{METHOD}/{ds}/{name}"
             common = ["--dataset", ds, "--method", METHOD, "--ratio", r, "--seed", SEED]   # kw (method kwargs) go to distill.py only
