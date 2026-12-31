@@ -117,3 +117,6 @@ graph has a time limit equal to the full-graph run's time on that dataset (`--ti
 
 ## ClustGDD memory-efficient row (`--method clustgdd_mem`)
 Same algorithm and outputs as `clustgdd`, evaluated in a memory-lean order for ogbn-arxiv 3% and Reddit; extra row only. `python kaggle/run_all.py clustgdd_mem`. See methods/clustgdd_mem/DOCUMENTATION.md.
+
+## GCond (ICLR 2022)
+`--method gcond` (needs `pip install deeprobust --no-deps`). Bi-level gradient matching with a learned edge generator; dense weighted output; transductive agent for all datasets; see methods/gcond/DOCUMENTATION.md. Expected OOM from the n_syn^2 edge generator on the larger ratios.
